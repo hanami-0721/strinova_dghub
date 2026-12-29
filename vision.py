@@ -1,4 +1,14 @@
-"""视觉采集：截取血条、计算血量比例、把事件发送给本地桥接器。"""
+"""视觉采集：截取血条、计算血量比例、把事件发送给本地桥接器。
+
+这个进程是整条链路的起点：
+1. 按 config.json 的 region 截屏；
+2. 确认游戏在前台、画面不是黑屏；
+3. 调用 hpdetect.compute_hp_ratio() 得到 0~1 的血量比例；
+4. 用 HPStateMachine 把比例变成 hp_drop / hp_restore 事件；
+5. 通过后台线程把事件 POST 到 dghub.py 的本地 HTTP 端点。
+
+视觉模块不直接操作电击器；它只负责“看”和“报告变化”。
+"""
 
 from __future__ import annotations
 
@@ -32,12 +42,18 @@ def capture_frame(region: dict[str, Any], all_screens: bool = True) -> np.ndarra
     top = int(region["top"])
     width = int(region["width"])
     height = int(region["height"])
+    # region 使用当前进程的物理像素 / 虚拟屏幕坐标；DPI 感知在 main() 中设置。
+    # all_screens=True 时，多显示器也使用同一套虚拟屏幕坐标。
     image = ImageGrab.grab(
         bbox=(left, top, left + width, top + height),
         all_screens=all_screens,
     )
+    # PIL 返回 RGB，OpenCV 需要 BGR；[::-1] 翻转通道后再 copy，
+    # 保证数组是连续的，后续 cv2.cvtColor 可以安全处理。
     rgb = np.asarray(image.convert("RGB"))
     bgr = rgb[:, :, ::-1].copy()
+    # 如果窗口最小化、坐标越界或显示器被移除，截图尺寸可能变化。
+    # 这里直接报错，让主循环把该帧当成无效输入。
     if bgr.shape[0] != height or bgr.shape[1] != width:
         raise RuntimeError(
             f"截图尺寸不符，期望 {width}x{height}，实际 {bgr.shape[1]}x{bgr.shape[0]}；"
@@ -69,12 +85,15 @@ class EventSender:
         self.url = url
         self.timeout = float(timeout)
         self.retries = int(retries)
+        # 事件统一走 JSON；配置了 token 时顺便带上认证头。
         self._headers = {"Content-Type": "application/json"}
         if token:
             self._headers["X-Bridge-Token"] = token
+        # 有界队列：网络故障时主循环不会被无限堆积的事件拖住。
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(
             maxsize=max(1, int(queue_size))
         )
+        # Session 只在发送线程中使用；主线程只负责入队。
         self._session = requests.Session()
         self._thread = threading.Thread(
             target=self._run,
@@ -84,6 +103,7 @@ class EventSender:
         self._thread.start()
 
     def send(self, event: dict[str, Any]) -> None:
+        # 入队是非阻塞的；队列满时丢弃最旧事件，保证最新状态优先。
         try:
             self._queue.put_nowait(event)
         except queue.Full:
@@ -103,6 +123,7 @@ class EventSender:
                 LOG.error("事件队列仍满，丢弃当前事件 %s", event.get("type"))
 
     def _run(self) -> None:
+        # close() 会放入 None 作为“排空队列后退出”的哨兵。
         while True:
             event = self._queue.get()
             try:
@@ -131,9 +152,11 @@ class EventSender:
                     time.sleep(0.2 * (attempt + 1))
                 continue
 
+            # 2xx 视为桥接器已接收。
             if 200 <= response.status_code < 300:
                 LOG.debug("事件已送达: %s", event.get("type"))
                 return
+            # 4xx 是请求本身有问题（如 token 错、参数非法），重试没有意义。
             if 400 <= response.status_code < 500:
                 LOG.error(
                     "桥接器拒绝事件（HTTP %s）: %s",
@@ -239,10 +262,13 @@ def run_once(config: dict[str, Any], args: argparse.Namespace) -> int:
 
 def run_loop(config: dict[str, Any], args: argparse.Namespace) -> int:
     vision = config["vision"]
+    # 状态机只处理“每帧血量比例”，与截图、网络无关，因此可以单独测试。
     state = HPStateMachine(vision)
     interval = float(vision["sample_interval_s"])
     dry_run = bool(args.dry_run)
 
+    # dry_run 为 True 时连桥接器都不需要，只打印检测结果。
+    # 注意这不同于桥接器自身的 --dry-run：后者仍然会走 HTTP 链路。
     sender: EventSender | None = None
     if not dry_run:
         bridge = config["bridge"]
@@ -268,15 +294,18 @@ def run_loop(config: dict[str, Any], args: argparse.Namespace) -> int:
     if args.delay > 0:
         time.sleep(args.delay)
 
+    # 以下状态只用于限制日志频率，以及检测“进入/离开游戏”的状态切换。
     last_foreground: bool | None = None
     last_capture_error_log = 0.0
     last_dark_log = 0.0
     try:
         while True:
             frame_start = time.monotonic()
+            # raw 为 None 表示这一帧没有可信读数，交给状态机按“无效输入”处理。
             raw: float | None = None
             foreground_ok = True
 
+            # 只有在游戏处于前台时，region 里的内容才可能是血条。
             try:
                 if not args.ignore_foreground:
                     foreground_ok, title = is_foreground_game(config)
@@ -294,6 +323,7 @@ def run_loop(config: dict[str, Any], args: argparse.Namespace) -> int:
 
             if foreground_ok:
                 try:
+                    # 截屏 → 黑屏检查 → 颜色掩码 → 血量比例。
                     frame = capture_frame(vision["region"], vision["all_screens"])
                     mean = float(frame.mean())
                     if mean < float(vision["min_mean_brightness"]):
@@ -319,9 +349,11 @@ def run_loop(config: dict[str, Any], args: argparse.Namespace) -> int:
                         LOG.warning("采集失败: %s", exc)
                         last_capture_error_log = time.monotonic()
 
+            # 无论这一帧是否有效都喂给状态机：无效帧会触发“超时后重置基准”的逻辑。
             now = time.monotonic()
             events = state.update(raw, now)
             for event in events:
+                # 事件在状态机里只包含业务信息；这里补上协议版本和唯一 ID。
                 payload = _event_payload(event)
                 if dry_run:
                     LOG.info(
@@ -341,12 +373,14 @@ def run_loop(config: dict[str, Any], args: argparse.Namespace) -> int:
                     )
                     sender.send(payload)  # type: ignore[union-attr]
 
+            # 补足到目标采样间隔；如果这一轮处理超过 interval，则立即进入下一轮。
             elapsed = time.monotonic() - frame_start
             if elapsed < interval:
                 time.sleep(interval - elapsed)
     except KeyboardInterrupt:
         LOG.info("收到 Ctrl+C，正在停止")
     finally:
+        # 退出前通知桥接器：把 strength 模式可能残留的基础强度清掉。
         if sender is not None:
             sender.send(_session_end_payload())
             sender.close()

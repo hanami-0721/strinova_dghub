@@ -1,4 +1,18 @@
-"""本地事件桥接器：接收视觉模块事件，调用 DGHub v2 HTTP API 控制电击。"""
+"""本地事件桥接器：接收视觉模块事件，调用 DGHub v2 HTTP API 控制电击。
+
+这是 vision.py 与 DGHub 之间的唯一通道，职责分三层：
+
+1. HTTP 层（BridgeRequestHandler）：
+   提供 /events、/health、/panic，解析并校验请求体。
+
+2. 控制层（BridgeController）：
+   事件去重、每分钟限流、fire/strength 模式换算、强度上限、暂停状态。
+
+3. 设备层（DGHubClient）：
+   封装 DGHub v2 API：读取状态、设置强度、设置波形、一次性开火。
+
+所有电击动作都必须先经过控制层，视觉模块无法直接访问设备。
+"""
 
 from __future__ import annotations
 
@@ -29,6 +43,13 @@ class DGHubError(RuntimeError):
 
 
 class DGHubClient:
+    """DGHub v2 插件接口的薄封装。
+
+    每个实例对应一个游戏连接（clientId）。URL 前缀固定为：
+        {base_url}/api/v2/game/{client_id}
+    具体接口见各方法及 DGHub 的 /api/docs。
+    """
+
     def __init__(self, base_url: str, client_id: str, timeout: float = 2.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.client_id = client_id
@@ -37,9 +58,11 @@ class DGHubClient:
         self._session.headers.update({"Accept": "application/json"})
 
     def close(self) -> None:
+        # 进程退出前释放连接池。
         self._session.close()
 
     def _url(self, suffix: str) -> str:
+        # clientId 可能是 UUID 或其他字符，统一做 URL 编码，避免路径注入/解析错误。
         return f"{self.base_url}/api/v2/game/{quote(self.client_id, safe='')}{suffix}"
 
     def _request(
@@ -49,6 +72,8 @@ class DGHubClient:
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         url = self._url(suffix)
+        # 网络层错误（连接拒绝、超时等）统一转换成 DGHubError，
+        # 让上层只处理一种异常类型。
         try:
             response = self._session.request(
                 method,
@@ -59,6 +84,8 @@ class DGHubClient:
         except requests.RequestException as exc:
             raise DGHubError(f"无法连接 DGHub（{url}）: {exc}") from exc
 
+        # DGHub 的业务错误通常仍是 HTTP 200 + JSON 中的 status=0，
+        # 所以不能只看 HTTP 状态码。
         try:
             data = response.json()
         except ValueError as exc:
@@ -69,6 +96,7 @@ class DGHubClient:
         if not isinstance(data, dict):
             raise DGHubError(f"DGHub 返回了意外的 JSON 类型：{type(data).__name__}")
 
+        # 先处理 HTTP 4xx/5xx，再处理业务 status=0。
         if response.status_code >= 400:
             raise DGHubError(
                 f"DGHub HTTP {response.status_code}: {data.get('message') or data.get('code') or response.text[:200]}"
@@ -79,15 +107,21 @@ class DGHubClient:
             )
         return data
 
+    # ---- 状态查询（只读） ----
+
     def get_game(self) -> dict[str, Any]:
+        """获取游戏连接信息：strengthConfig、clientStrength、currentPulseId 等。"""
         return self._request("GET", "")
 
     def get_strength_config(self) -> dict[str, Any]:
+        """获取当前基础强度/随机强度配置。"""
         data = self._request("GET", "/strength")
         strength_config = data.get("strengthConfig")
         if not isinstance(strength_config, dict):
             raise DGHubError("DGHub 未返回 strengthConfig")
         return strength_config
+
+    # ---- 强度控制 ----
 
     def set_strength(
         self,
@@ -96,6 +130,7 @@ class DGHubClient:
         sub: float | None = None,
         set_value: float | None = None,
     ) -> dict[str, Any]:
+        # DGHub 的请求体形如 {"strength": {"add": 1}}；add/sub/set 三选一。
         body: dict[str, float] = {}
         if add is not None:
             body["add"] = round(float(add), 3)
@@ -105,6 +140,7 @@ class DGHubClient:
             body["set"] = round(float(set_value), 3)
         if not body:
             raise ValueError("至少需要 add/sub/set 之一")
+        # DGHub 服务端会做范围限制，但我们仍然只发自己算好的数值。
         return self._request("POST", "/strength", {"strength": body})
 
     def set_random_strength(self, value: float) -> dict[str, Any]:
@@ -113,7 +149,10 @@ class DGHubClient:
     def reset_strength(self) -> dict[str, Any]:
         return self.set_strength(set_value=0)
 
+    # ---- 波形控制 ----
+
     def set_pulse(self, pulse_id: str | list[str]) -> dict[str, Any]:
+        # pulseId 可以是单个 ID，也可以是按顺序播放的 ID 列表。
         return self._request("POST", "/pulse", {"pulseId": pulse_id})
 
     def get_pulse(self) -> dict[str, Any]:
@@ -122,6 +161,8 @@ class DGHubClient:
     def get_pulse_list(self) -> dict[str, Any]:
         return self._request("GET", "/pulse_list")
 
+    # ---- 一次性开火 ----
+
     def fire(
         self,
         strength: float,
@@ -129,6 +170,8 @@ class DGHubClient:
         override: bool = False,
         pulse_id: str | None = None,
     ) -> dict[str, Any]:
+        # override=True：重复触发时重置计时；False：叠加持续时间。
+        # 为保证单次持续时间有界，项目默认使用 override=True。
         body: dict[str, Any] = {
             "strength": round(float(strength), 3),
             "time": int(time_ms),
@@ -155,6 +198,7 @@ def validate_event_payload(payload: Any) -> dict[str, Any]:
 
     event: dict[str, Any] = {"type": event_type}
 
+    # hp_drop / hp_restore 必须带 delta，并且符号要和类型一致。
     if event_type != "session_end":
         delta = payload.get("delta")
         if (
@@ -172,6 +216,7 @@ def validate_event_payload(payload: Any) -> dict[str, Any]:
         if abs(delta) > 1:
             raise ValueError("delta 的绝对值不能超过 1")
         event["delta"] = delta
+        # hp_ratio / prev_ratio 是可选的展示字段，如果提供就必须在 0~1。
         for key in ("hp_ratio", "prev_ratio"):
             if key in payload:
                 value = payload[key]
@@ -184,12 +229,14 @@ def validate_event_payload(payload: Any) -> dict[str, Any]:
                     raise ValueError(f"{key} 必须在 0~1")
                 event[key] = float(value)
 
+    # id 用于去重；长度限制不仅防止异常输入，也限制去重缓存的键大小。
     event_id = payload.get("id")
     if event_id is not None:
         if not isinstance(event_id, str) or not event_id or len(event_id) > 128:
             raise ValueError("id 必须是非空字符串（最长 128 字符）")
         event["id"] = event_id
 
+    # ts 只用于日志/调试显示，不参与控制逻辑。
     ts = payload.get("ts")
     if ts is not None:
         if (
@@ -203,6 +250,8 @@ def validate_event_payload(payload: Any) -> dict[str, Any]:
 
 
 def _half_up(value: float) -> int:
+    # Python 内置 round() 使用银行家舍入（2.5 -> 2），这里改成常见的四舍五入，
+    # 让“5% 扣血 × 2 = 10”等换算结果更符合直觉。
     return int(math.floor(value + 0.5))
 
 
@@ -226,10 +275,15 @@ class BridgeController:
         self._lock = threading.RLock()
         self._token = self.bridge_cfg.get("token")
 
+        # paused 是“锁存”的紧急停止：置为 True 后只能重启进程恢复。
         self.paused = False
+        # OrderedDict 同时作为“最近事件 ID 缓存”和“淘汰顺序”：
+        # 超过上限时淘汰最旧的 ID，避免内存无限增长。
         self._recent_ids: OrderedDict[str, None] = OrderedDict()
         self._recent_limit = 2048
+        # 最近 60 秒内已执行动作的时间戳，用于每分钟限流。
         self._event_times: deque[float] = deque()
+        # 仅用于 /health 与调试展示。
         self._last_event: dict[str, Any] | None = None
         self._total_events = 0
 
@@ -238,6 +292,7 @@ class BridgeController:
             return True
         if provided is None:
             return False
+        # compare_digest 是常量时间比较，避免通过响应时间推测 token。
         return hmac.compare_digest(provided, self._token)
 
     def _remember(self, event_id: str) -> None:
@@ -259,7 +314,9 @@ class BridgeController:
         return result
 
     def handle_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        # 所有事件串行处理：同一时刻最多只有一个 DGHub 动作在执行。
         with self._lock:
+            # 1) 暂停状态：直接拒绝，不再触碰设备。
             if self.paused:
                 return self._record_result(event["type"], {
                     "ok": True,
@@ -267,6 +324,7 @@ class BridgeController:
                     "skipped": "paused",
                 })
 
+            # 2) 幂等去重：同一个事件 ID 只执行一次。
             event_id = event.get("id")
             if event_id:
                 if event_id in self._recent_ids:
@@ -279,11 +337,13 @@ class BridgeController:
                 # 先记 ID 再执行动作：宁可少电一次，也避免重试造成重复电击。
                 self._remember(event_id)
 
+            # 3) session_end 不需要换算，只做一次归零。
             event_type = event["type"]
             if event_type == "session_end":
                 result = self._reset_strength("session_end", force=False)
                 return self._record_result(event_type, result)
 
+            # 4) 限流：最近 60 秒内实际执行的动作数不能超过配置值。
             now = self._clock()
             self._prune_event_times(now)
             if len(self._event_times) >= int(self.safety["max_events_per_minute"]):
@@ -293,6 +353,8 @@ class BridgeController:
                     "skipped": "rate_limited",
                 })
 
+            # 5) 按事件类型换算并执行。这里用 abs(delta)，因为符号已经由
+            #    validate_event_payload() 校验过，类型本身表达方向。
             delta = float(event["delta"])
             try:
                 if event_type == "hp_drop":
@@ -323,6 +385,8 @@ class BridgeController:
             raise DGHubError(f"DGHub 返回的基础强度无效：{strength_config.get('strength')!r}") from exc
 
     def _target_strength(self, delta_abs: float) -> tuple[int, float]:
+        # 换算公式：强度 = 百分比 × 每 1% 的强度，并受 max_delta_percent、
+        # min_strength、max_strength 三层限制。返回 (整数强度, 参与换算的百分比)。
         dghub = self.dghub_cfg
         delta_percent = min(delta_abs * 100.0, float(dghub["max_delta_percent"]))
         raw = delta_percent * float(dghub["strength_per_percent"])
@@ -339,6 +403,7 @@ class BridgeController:
             "strength": strength,
         }
 
+        # fire 模式：按计算出的绝对强度做一次有时长的开火。
         if dghub["mode"] == "fire":
             payload = {
                 "action": "fire",
@@ -368,7 +433,8 @@ class BridgeController:
             base.update(payload)
             return base
 
-        # strength 模式：在基础强度上增加，并保证不超过配置上限。
+        # strength 模式：在 DGHub 当前基础强度上增加。
+        # 先读取当前值，计算“离 max_strength 还有多少空间”，避免叠加超过上限。
         if self.dry_run:
             LOG.info("DRY-RUN 扣血 %.1f%% -> strength add %d", delta_percent, strength)
             base.update({"action": "strength_add", "dry_run": True})
@@ -403,6 +469,7 @@ class BridgeController:
         return base
 
     def _apply_restore(self, delta_abs: float) -> dict[str, Any]:
+        # 回血只在 strength 模式下有意义：一次性开火没有“降低强度”的概念。
         dghub = self.dghub_cfg
         if dghub["mode"] == "fire":
             return {
@@ -418,6 +485,7 @@ class BridgeController:
             }
 
         strength, delta_percent = self._target_strength(delta_abs)
+        # 回血减少量同样按扣血的换算规则计算，但不能减掉比当前基础强度更多的值。
         if self.dry_run:
             LOG.info("DRY-RUN 回血 %.1f%% -> strength sub %d", delta_percent, strength)
             return {
@@ -458,6 +526,12 @@ class BridgeController:
         }
 
     def _reset_strength(self, reason: str, *, force: bool) -> dict[str, Any]:
+        """把 DGHub 基础强度归零。
+
+        reason:
+        - session_end：视觉模块退出，受 reset_on_session_end 控制；
+        - panic：紧急停止，force=True，忽略是否允许自动归零的配置。
+        """
         dghub = self.dghub_cfg
         if reason == "session_end" and not dghub.get("reset_on_session_end"):
             return {"ok": True, "applied": False, "skipped": "reset_on_session_end_disabled"}
@@ -493,6 +567,7 @@ class BridgeController:
             }
 
     def shutdown(self) -> None:
+        """桥接器被 Ctrl+C 或进程退出时调用，尽力把基础强度归零。"""
         with self._lock:
             self.paused = True
             if self.dry_run or self._client is None:
@@ -506,6 +581,8 @@ class BridgeController:
                 LOG.error("桥接器退出时归零强度失败: %s", exc)
 
     def health(self) -> dict[str, Any]:
+        """返回桥接器状态，并实时查询 DGHub 当前强度/波形。"""
+        # 查询 DGHub 时也持有锁，避免和 handle_event() 并发使用同一个 Session。
         with self._lock:
             info: dict[str, Any] = {
                 "ok": True,
@@ -539,10 +616,12 @@ class BridgeController:
 def prepare_dghub(config: dict[str, Any], client: DGHubClient) -> dict[str, Any]:
     """启动时检查 DGHub 状态，并按配置归零随机强度/基础强度、设置波形。"""
     dghub = config["dghub"]
+    # 先读取一次状态，确认 clientId 有效，同时拿到当前强度/波形信息。
     game = client.get_game()
     strength_config = game.get("strengthConfig") or {}
     current_pulse = game.get("currentPulseId")
 
+    # 可选的启动清理：让每次测试从可预测的状态开始。
     if dghub["zero_random_strength"] and strength_config.get("randomStrength") not in (0, None):
         client.set_random_strength(0)
         LOG.info("已将 DGHub 随机强度归零，确保强度可控")
@@ -551,6 +630,7 @@ def prepare_dghub(config: dict[str, Any], client: DGHubClient) -> dict[str, Any]
         client.reset_strength()
         LOG.info("已将 DGHub 基础强度归零")
 
+    # 如果配置了固定波形就在启动时选中；否则沿用 DGHub 当前波形。
     if dghub.get("pulse_id"):
         client.set_pulse(dghub["pulse_id"])
         LOG.info("已设置 DGHub 波形为 %s", dghub["pulse_id"])
@@ -578,6 +658,8 @@ def prepare_dghub(config: dict[str, Any], client: DGHubClient) -> dict[str, Any]
 
 
 class BridgeHTTPServer(ThreadingHTTPServer):
+    """多线程 HTTP 服务器：每个请求一个线程，daemon_threads 保证退出时不被阻塞。"""
+
     daemon_threads = True
     allow_reuse_address = True
 
@@ -587,9 +669,12 @@ class BridgeHTTPServer(ThreadingHTTPServer):
 
 
 class BridgeRequestHandler(BaseHTTPRequestHandler):
+    """处理 /events、/health、/panic 三个端点。"""
+
     server_version = "StrinovaDGHubBridge/1.0"
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        # 所有响应都明确带 Content-Length；默认 HTTP/1.0 响应后连接关闭。
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -607,6 +692,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             return False
 
     def do_GET(self) -> None:  # noqa: N802
+        # 目前 GET 只提供健康检查，其余路径统一 404。
         path = urlparse(self.path).path
         if path == "/health":
             self._send_json(200, self.server.controller.health())  # type: ignore[attr-defined]
@@ -614,9 +700,11 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        # 注意：解析 path 时忽略 query string，只比较路径部分。
         path = urlparse(self.path).path
         controller: BridgeController = self.server.controller  # type: ignore[attr-defined]
 
+        # /panic 不要求事件 body，只要求（如果配置了）token。
         if path == "/panic":
             if not self._authorized():
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
@@ -631,6 +719,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(401, {"ok": False, "error": "unauthorized"})
             return
 
+        # 读取并限制 Content-Length，防止异常/恶意的大请求体占满内存。
         length_header = self.headers.get("Content-Length")
         if length_header is None:
             self._send_json(411, {"ok": False, "error": "content_length_required"})
@@ -647,6 +736,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(413, {"ok": False, "error": "body_too_large"})
             return
 
+        # 先做“请求形状”校验（JSON/字段/符号），再进入控制层。
         body = self.rfile.read(length)
         try:
             payload = json.loads(body.decode("utf-8"))
@@ -672,6 +762,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
 
 
 def check_dghub(config: dict[str, Any]) -> int:
+    """只读检查 DGHub 连接、强度配置和波形列表，不发送任何电击。"""
     dghub = config["dghub"]
     client = DGHubClient(dghub["base_url"], dghub["client_id"], timeout=config["bridge"]["timeout_s"])
     try:
@@ -727,19 +818,23 @@ def main(argv: list[str] | None = None) -> int:
     bridge_cfg = config["bridge"]
     client_id = dghub["client_id"].strip()
 
+    # --check 是只读检查：不监听端口，也不发送电击。
     if args.check:
         if is_placeholder_client_id(client_id):
             LOG.error("请先把 config.json 的 dghub.client_id 改成 DGHub 中实际的 clientId")
             return 2
         return check_dghub(config)
 
+    # dry_run 为 True 时不创建 DGHub 客户端，所有动作只写日志。
     dry_run = bool(args.dry_run or dghub["dry_run"])
     client: DGHubClient | None = None
     if not dry_run:
+        # 真实模式必须有真实 clientId；占位值直接拒绝启动，避免误操作。
         if is_placeholder_client_id(client_id):
             LOG.error("请先把 config.json 的 dghub.client_id 改成 DGHub 中实际的 clientId（或先用 --dry-run）")
             return 2
         client = DGHubClient(dghub["base_url"], client_id, timeout=bridge_cfg["timeout_s"])
+        # 启动清理：按配置归零随机强度/基础强度，并检查/设置波形。
         try:
             prepare_dghub(config, client)
         except DGHubError as exc:
@@ -750,6 +845,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     controller = BridgeController(config, client, dry_run=dry_run)
+    # 绑定本机端口；配置校验已经保证 host 是回环地址。
     try:
         server = BridgeHTTPServer((bridge_cfg["host"], bridge_cfg["port"]), controller)
     except OSError as exc:
@@ -768,10 +864,12 @@ def main(argv: list[str] | None = None) -> int:
         dghub["max_strength"],
     )
     try:
+        # 阻塞在这里等待 HTTP 请求；Ctrl+C 会抛出 KeyboardInterrupt。
         server.serve_forever()
     except KeyboardInterrupt:
         LOG.info("收到 Ctrl+C，正在停止桥接器")
     finally:
+        # 无论正常退出还是异常，都关闭端口并尽力归零 DGHub 强度。
         server.server_close()
         controller.shutdown()
         if client is not None:

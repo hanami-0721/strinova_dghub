@@ -1,4 +1,18 @@
-"""项目配置的默认值、加载、校验与日志初始化。"""
+"""项目配置的默认值、加载、校验与日志初始化。
+
+本模块是全项目的配置入口：
+1. DEFAULT_CONFIG 保存开箱即用的默认值；
+2. load_config() 把默认值和 config.json 做深度合并；
+3. validate_config() 在启动前拒绝危险或非法的配置；
+4. setup_logging() 为各进程创建控制台和文件日志。
+
+配置分为五段：
+- vision：截屏区域、HSV 颜色、采样频率与血量状态机参数；
+- bridge：vision 与 dghub 之间的本地 HTTP 参数；
+- dghub：到 DGHub 的连接、惩罚模式和强度换算；
+- safety：硬上限与限流，防止误配置导致过高输出；
+- logging：日志级别与轮转文件。
+"""
 
 from __future__ import annotations
 
@@ -13,7 +27,11 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.json"
 
+# 默认配置。运行时的最终配置 = 这里的默认值 + config.json 中覆盖的字段。
+# 注意：vision.region、vision.hsv_lower、vision.hsv_upper 只是示例值，
+# 首次使用必须运行 calibrate.py 按实际游戏画面标定。
 DEFAULT_CONFIG: dict[str, Any] = {
+    # 视觉识别：截屏区域、HSV 颜色、采样频率与状态机参数。
     "vision": {
         "region": {"left": 800, "top": 950, "width": 320, "height": 30},
         "all_screens": True,
@@ -32,6 +50,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "window_titles": ["Strinova", "卡拉彼丘", "卡拉比丘"],
         "debug": False,
     },
+    # 本地事件桥接器：vision 通过这里的地址向 dghub 发送事件。
     "bridge": {
         "host": "127.0.0.1",
         "port": 8891,
@@ -41,6 +60,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "retries": 1,
         "queue_size": 100,
     },
+    # 到 DGHub 的连接与电击换算。
     "dghub": {
         "base_url": "http://127.0.0.1:8080",
         "client_id": "REPLACE_ME",
@@ -59,11 +79,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reset_on_session_end": True,
         "zero_random_strength": True,
     },
+    # 安全硬上限：dghub 段的配置不能超过这里的值。
     "safety": {
         "hard_max_strength": 40,
         "hard_max_fire_duration_ms": 5000,
         "max_events_per_minute": 60,
     },
+    # 日志：实际运行时会在文件名后追加 -vision / -bridge 等角色后缀。
     "logging": {
         "level": "INFO",
         "file": "logs/strinova_dghub.log",
@@ -112,13 +134,23 @@ def _require_bool(section: dict[str, Any], name: str, path: str) -> bool:
 
 
 def validate_config(cfg: dict[str, Any]) -> None:
+    """启动前强校验配置。
+
+    这里不仅检查类型，还检查会导致危险输出的组合，例如：
+    - max_strength 超过 safety.hard_max_strength；
+    - fire_duration_ms 超过硬上限；
+    - bridge.host 不是本机回环地址；
+    - HSV 值超出 OpenCV 的范围。
+    """
     _require(isinstance(cfg, dict), "配置顶层必须是 JSON 对象")
+    # 先保证五个配置段都存在，后面的校验就有明确的目标字段。
     for section_name in ("vision", "bridge", "dghub", "safety", "logging"):
         _require(
             isinstance(cfg.get(section_name), dict),
             f"缺少配置段：{section_name}",
         )
 
+    # ---------------- vision：截屏与识别参数 ----------------
     vision = cfg["vision"]
     region = vision.get("region")
     _require(isinstance(region, dict), "vision.region 必须是对象")
@@ -182,7 +214,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
         _require(len(titles) > 0, "vision.require_foreground 为 true 时 window_titles 不能为空")
     _require_bool(vision, "debug", "vision")
 
+    # ---------------- bridge：本地 HTTP 监听参数 ----------------
     bridge = cfg["bridge"]
+    # 只允许回环地址，避免事件端点暴露到局域网。
     _require(
         bridge.get("host") in ("127.0.0.1", "localhost"),
         "bridge.host 只能绑定本机回环地址（127.0.0.1 / localhost）",
@@ -209,6 +243,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
         "bridge.queue_size 必须是 >=1 的整数",
     )
 
+    # ---------------- dghub：连接 DGHub 与惩罚模式 ----------------
     dghub = cfg["dghub"]
     base_url = dghub.get("base_url")
     _require(
@@ -252,6 +287,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
         "dghub.pulse_id 必须是非空字符串或 null",
     )
 
+    # ---------------- safety：不能被 dghub 段突破的硬上限 ----------------
     safety = cfg["safety"]
     hard_max_strength = _require_float(safety, "hard_max_strength", "safety")
     _require(0 < hard_max_strength <= 200, "safety.hard_max_strength 必须在 (0, 200]")
@@ -273,6 +309,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
         "dghub.fire_duration_ms 不能超过 safety.hard_max_fire_duration_ms",
     )
 
+    # ---------------- logging ----------------
     logging_cfg = cfg["logging"]
     level = logging_cfg.get("level")
     _require(
@@ -288,6 +325,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     config_path = Path(path) if path else DEFAULT_CONFIG_PATH
     _require(config_path.exists(), f"找不到配置文件：{config_path}")
     try:
+        # config.json 允许只写想修改的字段，其余字段由 deep_merge 补齐。
         raw = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ConfigError(f"读取配置失败：{exc}") from exc
@@ -298,7 +336,8 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
 
 
 def save_config(path: str | Path, cfg: dict[str, Any]) -> None:
-    """校验后写回配置文件。"""
+    """校验后写回配置文件（主要供 calibrate.py 保存标定结果）。"""
+    # 写回前再校验一次，避免把非法配置带到下一次启动。
     validate_config(cfg)
     config_path = Path(path)
     config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -316,6 +355,7 @@ def setup_logging(cfg: dict[str, Any], role: str | None = None) -> None:
     root.setLevel(level)
     root.handlers.clear()
 
+    # 每条日志带时间、级别和 logger 名称（vision / bridge / calibrate）。
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     console = logging.StreamHandler(sys.stderr)
     console.setLevel(level)

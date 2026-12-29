@@ -1,4 +1,12 @@
-"""交互式标定工具：框选血条区域、采样填充色并保存到 config.json。"""
+"""交互式标定工具：框选血条区域、采样填充色并保存到 config.json。
+
+标定分三步：
+1. 截取当前全部显示器画面，拖拽框选血条；
+2. 点击血条“已填充”部分的颜色，调节 HSV 容差和列填充阈值；
+3. 按 s 把 region / hsv_lower / hsv_upper / min_column_fill 写回配置。
+
+识别算法是颜色驱动的，所以这一步是首次使用前的必要步骤。
+"""
 
 from __future__ import annotations
 
@@ -25,13 +33,17 @@ LOG = logging.getLogger("calibrate")
 
 
 def grab_full_screen() -> tuple[np.ndarray, tuple[int, int]]:
+    """截取虚拟屏幕，并返回画面左上角的屏幕坐标。"""
     image = ImageGrab.grab(all_screens=True)
+    # RGB -> BGR；同时拿到虚拟屏幕原点，用于把窗口内坐标换算成屏幕绝对坐标。
     bgr = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
     return bgr, virtual_screen_origin()
 
 
 def fit_to_display(image: np.ndarray, max_width: int = 1400, max_height: int = 800) -> tuple[np.ndarray, float]:
+    """缩小全屏截图以便放进窗口；返回 (显示图像, 缩放比例)。"""
     height, width = image.shape[:2]
+    # 只缩小不放大；selectROI 返回的是显示坐标，后面要除以 scale 还原。
     scale = min(1.0, max_width / max(width, 1), max_height / max(height, 1))
     if scale < 1.0:
         resized = cv2.resize(
@@ -48,6 +60,8 @@ def noop(_value: int) -> None:
 
 
 def calibrate(config_path: str | None) -> int:
+    """交互式主流程：截屏 → 框选 → 取色 → 实时预览 → 保存。"""
+    # 标定必须使用和 vision.py 相同的物理像素坐标，所以先开启 DPI 感知。
     enable_dpi_awareness()
     cfg = load_config(config_path)
     save_path = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
@@ -66,16 +80,20 @@ def calibrate(config_path: str | None) -> int:
         print("未选择有效区域，已取消。")
         return 1
 
+    # selectROI 给出的是“缩放后显示图”里的坐标；先除以 scale 还原到全屏图，
+    # 再裁剪出血条 ROI。最终保存时还要加上虚拟屏幕原点 origin。
     x0 = int(round(rect[0] / scale))
     y0 = int(round(rect[1] / scale))
     width = int(round(rect[2] / scale))
     height = int(round(rect[3] / scale))
+    # 夹紧到全屏图范围内，防止拖到边缘时越界。
     x0 = max(0, min(x0, screen.shape[1] - 1))
     y0 = max(0, min(y0, screen.shape[0] - 1))
     width = max(1, min(width, screen.shape[1] - x0))
     height = max(1, min(height, screen.shape[0] - y0))
     roi = screen[y0 : y0 + height, x0 : x0 + width]
 
+    # 血条通常很矮，放大预览是为了看清掩码；zoom 最大 6 倍。
     zoom = max(1, min(6, int(960 / max(width, 1))))
     preview_size = (width * zoom, height * zoom)
     window = "2. Click filled HP color; adjust sliders; s=save q=quit r=resample"
@@ -88,10 +106,12 @@ def calibrate(config_path: str | None) -> int:
     state: dict[str, Any] = {"sample": None}
 
     def on_mouse(event: int, x: int, y: int, flags: int, param: Any) -> None:
+        # 鼠标坐标是放大预览里的坐标，除以 zoom 才是 roi 内的坐标。
         if event != cv2.EVENT_LBUTTONDOWN:
             return
         ox = max(0, min(int(x / zoom), width - 1))
         oy = max(0, min(int(y / zoom), height - 1))
+        # 取点击点附近 5x5 区域的 HSV 中位数，避免单个噪点影响采样。
         patch = roi[
             max(0, oy - 2) : min(height, oy + 3),
             max(0, ox - 2) : min(width, ox + 3),
@@ -99,6 +119,7 @@ def calibrate(config_path: str | None) -> int:
         if patch.size == 0:
             return
         hsv_patch = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV).reshape(-1, 3)
+        # 取 HSV 中位数作为样本颜色，比只取单个像素更稳定。
         median = np.median(hsv_patch, axis=0)
         state["sample"] = tuple(int(round(float(v))) for v in median)
         print(f"已采样颜色 HSV={state['sample']}")
@@ -114,6 +135,7 @@ def calibrate(config_path: str | None) -> int:
     upper: list[int] | None = None
     ratio: float | None = None
 
+    # 主预览循环：每轮根据滑块重新计算 HSV 范围、掩码和血量比例。
     while True:
         h_tol = cv2.getTrackbarPos("H tol", window)
         s_tol = cv2.getTrackbarPos("S tol", window)
@@ -138,6 +160,8 @@ def calibrate(config_path: str | None) -> int:
             )
         else:
             hue, sat, val = sample
+            # H 容差围绕采样值向两边展开并模 180；
+            # 如果跨过 0/179，lower[0] > upper[0]，build_hsv_mask 会按环绕处理。
             lower = [
                 (hue - h_tol) % 180,
                 max(0, sat - s_tol),
@@ -151,6 +175,7 @@ def calibrate(config_path: str | None) -> int:
             ratio, mask = compute_hp_ratio(roi, lower, upper, min_column_fill)
             mask_preview = cv2.resize(mask, preview_size, interpolation=cv2.INTER_NEAREST)
             frame = preview.copy()
+            # 把命中的像素用绿色半透明覆盖，方便肉眼判断阈值是否合适。
             hit = mask_preview > 0
             if np.any(hit):
                 frame[hit] = (
@@ -180,6 +205,7 @@ def calibrate(config_path: str | None) -> int:
             if sample is None or lower is None or upper is None:
                 print("请先点击血条填充部分取色，再保存。")
                 continue
+            # region 保存为虚拟屏幕绝对坐标（origin + 框选位置）。
             cfg["vision"]["region"] = {
                 "left": int(origin[0] + x0),
                 "top": int(origin[1] + y0),
@@ -218,6 +244,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
+        # 统一在这里捕获配置错误和其他未预期异常，给用户一个明确的退出码。
         return calibrate(args.config)
     except ConfigError as exc:
         print(f"配置错误: {exc}")
