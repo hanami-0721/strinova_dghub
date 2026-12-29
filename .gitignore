@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.python-version
+.venv/
+venv/
+logs/
+*.log
+*.png
+*.jpg
+.pytest_cache/
+.mypy_cache/

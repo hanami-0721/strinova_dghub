@@ -1,0 +1,61 @@
+{
+  "vision": {
+    "region": {
+      "left": 800,
+      "top": 950,
+      "width": 320,
+      "height": 30
+    },
+    "all_screens": true,
+    "hsv_lower": [0, 120, 120],
+    "hsv_upper": [10, 255, 255],
+    "min_column_fill": 0.3,
+    "min_mean_brightness": 8.0,
+    "sample_interval_s": 0.05,
+    "smoothing_frames": 3,
+    "min_delta": 0.01,
+    "event_cooldown_s": 0.25,
+    "death_threshold": 0.02,
+    "respawn_jump": 0.30,
+    "reset_after_invalid_s": 1.5,
+    "require_foreground": true,
+    "window_titles": ["Strinova", "卡拉彼丘", "卡拉比丘"],
+    "debug": false
+  },
+  "bridge": {
+    "host": "127.0.0.1",
+    "port": 8891,
+    "path": "/events",
+    "token": null,
+    "timeout_s": 1.5,
+    "retries": 1,
+    "queue_size": 100
+  },
+  "dghub": {
+    "base_url": "http://127.0.0.1:8080",
+    "client_id": "REPLACE_ME",
+    "mode": "fire",
+    "strength_per_percent": 2.0,
+    "min_strength": 1,
+    "max_strength": 20,
+    "max_delta_percent": 20.0,
+    "fire_duration_ms": 800,
+    "fire_override": true,
+    "pulse_id": null,
+    "heal_reduces": true,
+    "dry_run": false,
+    "reset_strength_on_start": true,
+    "reset_strength_on_exit": true,
+    "reset_on_session_end": true,
+    "zero_random_strength": true
+  },
+  "safety": {
+    "hard_max_strength": 40,
+    "hard_max_fire_duration_ms": 5000,
+    "max_events_per_minute": 60
+  },
+  "logging": {
+    "level": "INFO",
+    "file": "logs/strinova_dghub.log"
+  }
+}

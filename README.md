@@ -1,0 +1,404 @@
+# 卡拉彼丘 × DGHub 实时电击惩罚
+
+通过屏幕视觉实时读取《卡拉彼丘 / Strinova》角色血条，检测到扣血后通过本地 HTTP 桥接器调用 [DG-Lab Coyote Game Hub（DGHub）](https://github.com/hyperzlib/DG-Lab-Coyote-Game-Hub) 的 v2 插件接口，驱动电击器给出对应强度的电击；可选在回血时降低强度。
+
+> **安全警告**
+> 本项目会驱动电击设备。请务必先用 `--dry-run` 验证识别与换算，再从低强度开始测试；遵守设备与 DGHub 的强度上限，设置好紧急停止方式。出现疼痛、不适或任何异常时立即停止使用。不要用于医疗用途，不要在驾驶或操作机械时使用，未成年人、孕期或有心脏疾病等情况请勿使用。
+
+## 工作原理
+
+```
+┌────────────────────────────┐
+│ vision.py                  │
+│ 截屏 → HSV 颜色掩码 → 列填充率 │
+│ 中值滤波 → 状态机 → 节流      │
+└─────────────┬──────────────┘
+              │ POST http://127.0.0.1:8891/events
+              ▼
+┌────────────────────────────┐
+│ dghub.py（本地事件桥接器）     │
+│ 校验 → 去重 → 限流 → 安全上限   │
+└─────────────┬──────────────┘
+              │ DGHub v2 HTTP API
+              ▼
+┌────────────────────────────┐
+│ DGHub 127.0.0.1:8080       │
+└─────────────┬──────────────┘
+              ▼
+          DG-Lab 电击器
+```
+
+- `vision.py` 只做屏幕截图和图像识别，不读取游戏内存，也不向游戏注入代码。
+- `dghub.py` 是事件桥接层，负责把“扣血百分比”换算成强度，并执行安全限制。
+- `calibrate.py` 用于框选血条、采样血条填充色并写回 `config.json`。
+
+## 目录结构
+
+| 文件 | 作用 |
+| --- | --- |
+| [`config.json`](config.json) | 项目配置；**首次使用必须标定血条区域和颜色** |
+| [`config.py`](config.py) | 默认配置、JSON 校验、日志初始化 |
+| [`hpdetect.py`](hpdetect.py) | HSV 掩码、血条比例计算、血量变化状态机 |
+| [`vision.py`](vision.py) | 截屏主循环、前台窗口检测、事件发送 |
+| [`dghub.py`](dghub.py) | 本地 HTTP 桥接器、DGHub 客户端、安全控制 |
+| [`calibrate.py`](calibrate.py) | 交互式标定工具 |
+| [`winutil.py`](winutil.py) | Windows DPI 感知、前台窗口读取 |
+| [`requirements.txt`](requirements.txt) | Python 依赖 |
+| `tests/` | 单元测试与 HTTP 集成测试 |
+
+## 环境要求
+
+- Windows 10/11（截屏和前台窗口检测使用 Windows API）
+- Python 3.10 及以上
+- DGHub 已启动，电击器已连接，DGHub 中已启用游戏模式
+- 《卡拉彼丘》以**无边框窗口或窗口模式**运行，HUD 血条不能被其他窗口遮挡
+- 运行 `calibrate.py` 时需要桌面会话（OpenCV 预览窗口）
+
+> 独占全屏模式下截屏可能得到黑屏或错误画面，请使用无边框窗口。
+
+## 安装
+
+```powershell
+cd D:\strinova_dghub
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+如果系统里的 `python` 指向应用商店占位程序，请使用实际解释器路径，例如：
+
+```powershell
+& "C:\Users\<你的用户名>\AppData\Local\Python\pythoncore-3.14-64\python.exe" --version
+```
+
+## 第一步：准备 DGHub
+
+1. 启动 DGHub，连接电击器，确认设备已上线。
+2. 在 DGHub 的“游戏”页面选择一个波形；或者在 `config.json` 的 `dghub.pulse_id` 中填写波形 ID。
+3. 在 DGHub 中设置一个较低的**强度上限**。本项目的 `max_strength` 不会高于 DGHub 设备上限，但仍建议在 DGHub 侧再设一层限制。
+4. 找到当前游戏连接的 `clientId`，填入 `config.json`：
+
+```json
+"dghub": {
+  "base_url": "http://127.0.0.1:8080",
+  "client_id": "在 DGHub 中看到的真实 clientId"
+}
+```
+
+5. 检查连接：
+
+```powershell
+python dghub.py --check
+```
+
+该命令只读取 DGHub 状态，不发送电击。输出中应能看到 `strengthConfig`、`clientStrength`、`currentPulseId` 和波形列表。若输出报错，先不要把桥接器切到真实模式。
+
+默认情况下，真实启动桥接器时会：
+
+- 把 `randomStrength` 归零（`zero_random_strength: true`）；
+- 把基础强度归零（`reset_strength_on_start: true`）；
+- 若设置了 `pulse_id`，切换为指定波形。
+
+这样能保证每次测试从 0 开始、强度可预测。如果你不希望程序改动这些 DGHub 设置，请把对应布尔项改为 `false`。
+
+## 第二步：标定血条
+
+`config.json` 自带一个从模板继承的区域和红色阈值，**它只适用于某个特定分辨率和 HUD 位置，不能保证直接可用**，必须按你的游戏画面重新标定。
+
+1. 启动游戏，进入能看到血条的界面，保持无边框窗口模式。
+2. 运行：
+
+```powershell
+python calibrate.py
+```
+
+3. 在第一步弹出的截图中，拖动框选**血条本身**（尽量贴近血条内部，避开外框和角色名）。按 Enter 确认，按 c 取消。
+4. 在第二步窗口中点击血条“已填充”部分的颜色。点击后会生成 HSV 范围并实时预览绿色掩码。
+5. 拖动 `H tol`、`S tol`、`V tol` 调整色彩容差，拖动 `Col fill %` 调整“一列中至少多少像素命中才算已填充”。目标是：满血区域几乎全被标绿，空血区域不标绿。
+6. 按 `s` 保存到 `config.json`；按 `r` 重新取色；按 `q` 或 Esc 退出且不保存。
+
+标定原则：
+
+- 只框选血条填充区域，不要把外框、血条背景或文字包进去。
+- 如果血条有渐变、高光或分格，适当增大 S/V 容差。
+- 如果阴影或背景颜色接近血条，缩小容差或重新裁紧区域。
+- 如果血条为空时仍被大面积标绿，说明颜色范围太宽或区域包含太多背景。
+
+标定完成后验证：
+
+```powershell
+python vision.py --once --delay 3
+```
+
+运行后 3 秒内切回游戏窗口。命令会输出 `hp_ratio`（0~1）和截图平均亮度，应该与游戏当前血量比例接近。若输出“前台窗口不是游戏”，请把游戏窗口标题加入 `vision.window_titles`，或临时使用 `--ignore-foreground` 检查截图（忽略前台检查时，命令读取的是执行那一刻的整块屏幕）。
+
+## 第三步：无电击联调
+
+先确保链路跑通，但不让设备输出：
+
+**终端 A：桥接器干跑**
+
+```powershell
+python dghub.py --dry-run
+```
+
+终端会显示 `dry_run=true`，并监听 8891。干跑模式下不会调用 DGHub。
+
+**终端 B：视觉模块**
+
+```powershell
+python vision.py --delay 3
+```
+
+3 秒内切回游戏。此时视觉模块正常发送事件到桥接器，桥接器只打印 `DRY-RUN 扣血 ... -> fire ...`，不会真的电击。进入训练场或安全场景，观察扣血、回血、死亡/重生时终端输出是否符合预期。
+
+也可以让视觉模块自身干跑（不经过桥接器）：
+
+```powershell
+python vision.py --dry-run --delay 3
+```
+
+## 第四步：正式运行
+
+1. 确认 DGHub 已连接，波形已选择，强度上限设得足够低。
+2. 终端 A：
+
+```powershell
+python dghub.py
+```
+
+3. 终端 B：
+
+```powershell
+python vision.py --delay 3
+```
+
+4. 切回游戏。扣血时桥接器会调用 DGHub：
+
+   - 默认 `fire` 模式：调用 `POST /api/v2/game/{clientId}/action/fire`，按扣血比例触发一次电击；
+   - `strength` 模式：调用 `POST /api/v2/game/{clientId}/strength` 做基础强度加减。
+
+### 紧急停止
+
+- 在浏览器或 PowerShell 中调用桥接器的紧急停止端点：
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8891/panic
+```
+
+  如果配置了 `bridge.token`，请加上请求头：
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8891/panic -Headers @{ "X-Bridge-Token" = "你的token" }
+```
+
+  调用后桥接器会暂停处理所有事件，并尽力把基础强度归零；重新启用需要重启桥接器。
+
+- 在视觉模块或桥接器窗口按 `Ctrl+C`。桥接器退出时会把基础强度归零；视觉模块退出时会发送 `session_end`，桥接器收到后也会归零。
+- DGHub 的 `action/fire` 接口没有文档化的“取消开火”接口；如果正在执行一次性开火，最直接的方式是通过 DGHub 界面停止输出或切断设备电源。默认单次开火只有 800ms。
+
+## 惩罚模式与换算
+
+配置项 `dghub.mode`：
+
+### `fire`（默认，推荐）
+
+每次血量变化事件触发一次 `action/fire`：
+
+- 扣血：`delta_percent = min(|delta| × 100, max_delta_percent)`；
+- 目标强度：`round(delta_percent × strength_per_percent)`，再限制在 `[min_strength, max_strength]`；
+- 触发：`strength=目标强度`、`time=fire_duration_ms`、`override=fire_override`；
+- 回血事件在 `fire` 模式下被忽略（一次性开火没有“减强度”的概念）；
+- 如果 `pulse_id` 为空，使用 DGHub 当前波形。
+
+`fire_override: true` 表示新开火会重置计时而不是叠加时长，建议保持 `true`。
+
+### `strength`
+
+- 扣血：调用强度 `add`，增加量同上，并读取当前基础强度，保证不超过 `max_strength`；
+- 回血：当 `heal_reduces: true` 时调用强度 `sub`，减量同样换算，且不超过当前基础强度；
+- `reset_strength_on_start`、`reset_on_session_end`、`reset_strength_on_exit` 控制何时归零；
+- 桥接器启动时还会检查当前基础强度，避免残留。
+
+### 事件节奏与重生保护
+
+- 视觉模块每 `sample_interval_s` 秒采样一次，默认 50ms（20 帧/秒）。
+- `smoothing_frames` 使用中值滤波抑制单帧噪点。
+- `min_delta` 是触发变化的最小血量比例，默认 0.01（1%）。
+- `event_cooldown_s` 内多次变化会合并为一次事件，避免一次掉血被拆成很多次电击。
+- 首次采样只建立基准，不触发事件。
+- 血量低于 `death_threshold` 视为死亡；死亡后重新回到较高血量、或单次上升超过 `respawn_jump` 时视为重生/回合重置，只重建基准，不发送 `hp_restore`。
+- 游戏不在前台、截图过暗或采集异常时输入无效数据；持续 `reset_after_invalid_s` 后基线会被重置，切回游戏后重新建立基线。
+
+## 配置说明
+
+完整默认值见 [`config.json`](config.json)。主要字段：
+
+### `vision`
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `region` | `{left:800, top:950, width:320, height:30}` | 血条区域（物理像素、虚拟屏幕坐标）；**必须标定** |
+| `all_screens` | `true` | 是否截取全部显示器组成的虚拟屏幕 |
+| `hsv_lower` / `hsv_upper` | 红色范围 | OpenCV HSV 范围；H 为 0~179，S/V 为 0~255；H 下界大于上界时表示跨 0/179 环绕 |
+| `min_column_fill` | `0.3` | 一列中命中掩码的像素比例达到多少才算该列“已填充” |
+| `min_mean_brightness` | `8.0` | 截图平均亮度低于此值视为无效帧，防止黑屏误判 |
+| `sample_interval_s` | `0.05` | 采样间隔 |
+| `smoothing_frames` | `3` | 中值滤波窗口 |
+| `min_delta` | `0.01` | 最小触发血量变化比例 |
+| `event_cooldown_s` | `0.25` | 事件合并/节流窗口 |
+| `death_threshold` | `0.02` | 死亡判定的血量阈值 |
+| `respawn_jump` | `0.30` | 单次上升超过此值视为重生/重置 |
+| `reset_after_invalid_s` | `1.5` | 连续无效输入多久后重置基线 |
+| `require_foreground` | `true` | 仅当前台窗口匹配游戏标题时才采集 |
+| `window_titles` | `["Strinova","卡拉彼丘","卡拉比丘"]` | 前台窗口标题关键字（子串匹配、忽略大小写） |
+| `debug` | `false` | 输出每帧血量读数 |
+
+### `bridge`
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `host` | `127.0.0.1` | **只能绑定本机回环地址**，避免被局域网访问 |
+| `port` | `8891` | 视觉模块连接的事件端口 |
+| `path` | `/events` | 事件路径 |
+| `token` | `null` | 可选本地共享令牌；设置后视觉模块和 `/panic` 都必须携带 `X-Bridge-Token` |
+| `timeout_s` | `1.5` | 视觉模块发送超时 |
+| `retries` | `1` | 发送失败重试次数 |
+| `queue_size` | `100` | 视觉模块发送队列长度 |
+
+### `dghub`
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `base_url` | `http://127.0.0.1:8080` | DGHub 地址 |
+| `client_id` | `REPLACE_ME` | 游戏连接 ID；正式运行前必须替换 |
+| `mode` | `fire` | `fire` 或 `strength` |
+| `strength_per_percent` | `2.0` | 每扣 1% 血对应的强度 |
+| `min_strength` | `1` | 单次强度下限 |
+| `max_strength` | `20` | 单次/基础上限 |
+| `max_delta_percent` | `20.0` | 单次事件最多按多少百分比换算，防止 100% 掉血直接拉满 |
+| `fire_duration_ms` | `800` | 一次性开火时长 |
+| `fire_override` | `true` | 新开火覆盖计时 |
+| `pulse_id` | `null` | 指定波形 ID；空则用当前波形 |
+| `heal_reduces` | `true` | `strength` 模式下回血是否降低强度 |
+| `dry_run` | `false` | 桥接器干跑开关；也可用 `--dry-run` 临时覆盖 |
+| `reset_strength_on_start` | `true` | 启动时把基础强度归零 |
+| `reset_strength_on_exit` | `true` | 退出时把基础强度归零 |
+| `reset_on_session_end` | `true` | 视觉模块退出时归零 |
+| `zero_random_strength` | `true` | 启动时将随机强度归零 |
+
+### `safety`
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `hard_max_strength` | `40` | `max_strength` 的硬上限，配置超过它会启动失败 |
+| `hard_max_fire_duration_ms` | `5000` | `fire_duration_ms` 的硬上限 |
+| `max_events_per_minute` | `60` | 桥接器每分钟最多执行的动作数，超出会跳过并记录 |
+
+### `logging`
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `level` | `INFO` | 日志级别 |
+| `file` | `logs/strinova_dghub.log` | 滚动日志文件；实际运行时按进程追加后缀；设为 `null` 可关闭文件日志 |
+
+## 事件协议
+
+视觉模块向桥接器发送：
+
+```json
+{
+  "version": 1,
+  "id": "唯一事件ID",
+  "type": "hp_drop",
+  "hp_ratio": 0.85,
+  "prev_ratio": 0.90,
+  "delta": -0.05,
+  "ts": 1760000000.0
+}
+```
+
+- `hp_drop`：`delta` 必须为负；
+- `hp_restore`：`delta` 必须为正；
+- `session_end`：不需要 `delta`，用于让桥接器归零强度；
+- `id` 用于桥接器去重；视觉模块开启 `retries` 时，重复事件不会重复电击。
+
+桥接器端点：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/events`（可配置） | 接收事件；配置了 token 时需带 `X-Bridge-Token` |
+| `GET` | `/health` | 返回桥接器状态、模式和 DGHub 连接信息 |
+| `POST` | `/panic` | 暂停桥接器并尽力归零强度；重启桥接器才能恢复 |
+
+## 安全机制清单
+
+- 桥接器只绑定 `127.0.0.1`，配置校验拒绝非回环地址。
+- 事件请求体大小上限、字段类型/范围校验、正负号校验。
+- 事件 ID 去重，视觉模块重试不会重复电击。
+- 每分钟动作次数限制。
+- 强度/开火时长有配置上限和硬上限双重约束。
+- 前台窗口检查 + 截图亮度检查，避免把桌面或其他窗口误认成血条。
+- 中值滤波、最小变化阈值、事件冷却、重生/回合重置保护。
+- `--dry-run` 可完整验证链路而不驱动设备。
+- 启动/退出/视觉模块结束/紧急停止时归零基础强度。
+
+## 常见问题
+
+**`python` 没有输出或没有安装依赖**
+
+Windows 应用商店的 `python.exe` 可能只是占位程序。用 `where.exe python` 找到真实解释器，或用 `.venv` 里的 Python。
+
+**视觉模块一直提示“前台窗口不是游戏”**
+
+把游戏窗口标题加入 `vision.window_titles`。可以在运行游戏时切到其他窗口前观察标题栏；本项按子串匹配，不需要完整标题。也可以先临时加 `--ignore-foreground` 验证画面。
+
+**`vision.py --once` 总是 0 或 1**
+
+先重新运行 `calibrate.py`。常见原因：框选区域包含外框/背景、颜色容差过宽、血条填充色与默认红色不同、截图区域对应到了桌面而不是游戏。检查 `hp_ratio` 和终端里的 `mean_brightness`。
+
+**分辨率或 HUD 缩放变化后失灵**
+
+重新标定。程序已调用 Windows DPI 感知接口，坐标使用物理像素；若修改了显示器缩放或游戏 HUD 缩放，`region` 仍需重新框选。
+
+**桥接器日志显示 JSON 错误或 401**
+
+确认视觉模块与桥接器使用同一个配置文件；`bridge.token` 一致。若使用不同配置文件，可用各自的 `--config` 同时指定。
+
+**桥接器无法连接 DGHub**
+
+确认 DGHub 已启动、电击器已连接、`client_id` 是当前游戏连接的 ID、`base_url` 端口正确。先用 `python dghub.py --check` 排查。DGHub 不可达时桥接器仍会启动，但事件会返回 502。
+
+**桥接器打印了 fire，但设备没有输出**
+
+检查：DGHub 中是否选了波形、`pulse_id` 是否正确、设备是否连接、DGHub 的输出开关是否打开、强度上限是否为 0，以及是否被 `safety` 限流。第一次使用时请先在 DGHub 界面手动确认波形可以输出。
+
+**`strength` 模式回血不降低强度**
+
+检查 `heal_reduces` 是否为 `true`；如果基础强度本来已是 0，自然无法再减。`fire` 模式不处理回血。
+
+**端口被占用**
+
+修改 `bridge.port` 与对应的防火墙/快捷方式；视觉模块会自动读取同一个 `config.json`。如果 DGHub 端口不是 8080，修改 `dghub.base_url`。
+
+**日志在哪里**
+
+默认写入 `logs/strinova_dghub-vision.log` 和 `logs/strinova_dghub-bridge.log`，同时输出到控制台。可以用 `--debug` 增加调试输出。
+
+## 运行测试
+
+测试不连接真实 DGHub，也不截取屏幕：
+
+```powershell
+python -m unittest discover -s tests -t . -v
+```
+
+## 已知限制
+
+- 只识别一个血条区域；若游戏有护盾、额外生命值或多段血条，需要自行扩展识别逻辑。
+- 颜色阈值是静态配置，不同 HUD 主题、血条皮肤或画质设置可能需要重新标定。
+- 前台窗口标题匹配基于关键字；如果游戏标题变化，需要更新 `window_titles`。
+- 依赖 Windows 截图与 DGHub 本地 API；DGHub 没有文档化的“取消一次性开火”接口，紧急停止时仍需配合 DGHub 界面或设备电源。
+- 若视觉模块被强制杀死而来不及发送 `session_end`，`strength` 模式下可能残留基础强度；请按 Ctrl+C 停止桥接器或调用 `/panic` 归零。
+- DGHub 的 B 通道倍数、强度变化间隔等设置不在本项目控制范围内；如需绝对可控，请在 DGHub 侧设置更低的强度上限，或关闭这些增强项。
+- 游戏反作弊与用户协议限制请自行确认；本项目只截屏，不读写游戏内存、不注入游戏进程。
