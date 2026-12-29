@@ -62,7 +62,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     # 到 DGHub 的连接与电击换算。
     "dghub": {
-        "base_url": "http://127.0.0.1:8080",
+        "base_url": "http://127.0.0.1:8920",
         "client_id": "REPLACE_ME",
         "mode": "fire",
         "strength_per_percent": 2.0,

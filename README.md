@@ -22,7 +22,7 @@
               │ DGHub v2 HTTP API
               ▼
 ┌────────────────────────────┐
-│ DGHub 127.0.0.1:8080       │
+│ DGHub 127.0.0.1:8920       │
 └─────────────┬──────────────┘
               ▼
           DG-Lab 电击器
@@ -50,7 +50,7 @@
 
 - Windows 10/11（截屏和前台窗口检测使用 Windows API）
 - Python 3.10 及以上
-- DGHub 已启动，电击器已连接，DGHub 中已启用游戏模式
+- DGHub 已启动，郊狼主机已连接，并已在 DGHub 中点击“启动输出”
 - 《卡拉彼丘》以**无边框窗口或窗口模式**运行，HUD 血条不能被其他窗口遮挡
 - 运行 `calibrate.py` 时需要桌面会话（OpenCV 预览窗口）
 
@@ -71,27 +71,69 @@ python -m pip install -r requirements.txt
 & "C:\Users\<你的用户名>\AppData\Local\Python\pythoncore-3.14-64\python.exe" --version
 ```
 
-## 第一步：准备 DGHub
+## 第一步：准备 DGHub 并连接郊狼主机
 
-1. 启动 DGHub，连接电击器，确认设备已上线。
-2. 在 DGHub 的“游戏”页面选择一个波形；或者在 `config.json` 的 `dghub.pulse_id` 中填写波形 ID。
-3. 在 DGHub 中设置一个较低的**强度上限**。本项目的 `max_strength` 不会高于 DGHub 设备上限，但仍建议在 DGHub 侧再设一层限制。
-4. 找到当前游戏连接的 `clientId`，填入 `config.json`：
+本项目**不直接通过蓝牙连接电击器**，而是通过 HTTP 控制 DGHub；实体设备与 DGHub 的连接要先在 DGHub 中完成。
+
+### 1. 安装并启动 DGHub
+
+1. 从 [DGHub Releases](https://github.com/hyperzlib/DG-Lab-Coyote-Game-Hub/releases) 下载 Windows 发行包（如 `coyote-game-hub-windows-amd64-dist.zip`）。
+2. 解压后运行 `start.bat`。
+3. 在浏览器打开 `http://localhost:8920`（DGHub 官方默认端口）。
+   - 同目录 `config.yaml` 的 `port` 字段如果被改过，以该值为准；本项目的 `dghub.base_url` 必须与它一致。
+4. 建议使用 Chrome 或 Edge 访问控制面板，因为 DGHub 的蓝牙直连依赖 Web Bluetooth。
+
+### 2. 连接实体电击器
+
+以下两种方式二选一。设备同一时间通常只能被一个蓝牙中心连接，连接前请先断开手机 App 或另一个控制端。
+
+#### 方式 A：电脑蓝牙直连（推荐，延迟最低）
+
+1. 长按郊狼主机电源键开机，确认设备电量并连接好电极线。
+2. 打开 Windows 蓝牙，确保电脑蓝牙适配器支持 BLE（蓝牙 4.0+）。
+3. 在 DGHub 控制面板顶部点击 **“连接设备”**。
+4. 切换到 **“蓝牙连接郊狼”** 标签页：
+   - 郊狼 3.0：点击 **“连接郊狼 3.0”**，设备广播名通常为 `47L121000`；
+   - 郊狼 2.0：点击 **“连接郊狼 2.0”**，设备广播名通常为 `D-LAB ESTIM01`。
+5. 在浏览器弹出的蓝牙选择框中选择对应设备并确认。DGHub 顶部状态变为 **“已连接”** 即成功。
+   - 一般不需要先在 Windows“设置 → 蓝牙”中手动配对；如果搜索不到，先关闭手机蓝牙/App，再重新扫描。
+   - Firefox 不支持 Web Bluetooth，请改用 Chrome 或 Edge。
+
+#### 方式 B：通过 DG-LAB App 扫码（电脑没有蓝牙时使用）
+
+1. 手机安装 DG-LAB 官方 App，先用手机通过蓝牙连接郊狼主机。
+2. 确保手机和电脑连接到同一个局域网（同一 Wi-Fi）。
+3. 在 DGHub 中点击 **“连接设备”**，切换到 **“连接 DG-Lab”** 标签页。
+4. 在该页面的“连接地址”下拉框中选择手机可以访问的地址（通常是 `192.168.x.x`），然后用 DG-LAB App 扫描二维码完成 SOCKET/扫码连接。
+5. 连接成功后，DGHub 同样显示 **“已连接”**。
+
+> “通过客户端ID连接”标签页用于连接已经知道的客户端或恢复之前的连接，不是第一次连接硬件用的入口。
+
+### 3. 设置输出并取得 clientId
+
+1. 在 DGHub 的 **“强度配置”** 页把基础强度、随机强度和一键开火强度限制设低；在蓝牙连接面板或 DG-LAB App 中设置较低的 A/B 强度上限。
+   - 电极接在 A 通道时保持默认即可；如果接在 B 通道，需要在“强度配置”中启用 **B 通道** 并设置强度倍数，否则 B 通道不会输出。
+2. 在 **“波形配置”** 页选择一个波形，然后点击顶部的 **“启动输出”**。首次使用建议先在 DGHub 界面确认能正常输出，再用本项目接入。
+3. 连接成功后，点击顶部 **“连接信息”**，复制其中的 **“客户端ID”**（一串 UUID）。这个 ID 才是本项目需要的 `client_id`。
+   - 连接对话框里的“当前客户端ID”和“连接信息”里的“客户端ID”是同一个值。
+   - “游戏连接码”形如 `clientId@http://...`，本项目只需要其中的 `clientId` 部分。
+
+### 4. 配置项目
 
 ```json
 "dghub": {
-  "base_url": "http://127.0.0.1:8080",
-  "client_id": "在 DGHub 中看到的真实 clientId"
+  "base_url": "http://127.0.0.1:8920",
+  "client_id": "在 DGHub“连接信息”中看到的客户端ID"
 }
 ```
 
-5. 检查连接：
+然后检查连接：
 
 ```powershell
 python dghub.py --check
 ```
 
-该命令只读取 DGHub 状态，不发送电击。输出中应能看到 `strengthConfig`、`clientStrength`、`currentPulseId` 和波形列表。若输出报错，先不要把桥接器切到真实模式。
+该命令只读取 DGHub 状态，不发送电击。输出中应能看到 `strengthConfig`、`clientStrength`、`currentPulseId` 和波形列表。若输出报错，先不要把桥接器切到真实模式，先按上面的步骤确认 DGHub 已连接、`client_id` 正确、端口一致。
 
 默认情况下，真实启动桥接器时会：
 
@@ -270,7 +312,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8891/panic -Headers @{ "X-B
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `base_url` | `http://127.0.0.1:8080` | DGHub 地址 |
+| `base_url` | `http://127.0.0.1:8920` | DGHub 地址，必须与 DGHub 的 `config.yaml` 中 `port` 一致 |
 | `client_id` | `REPLACE_ME` | 游戏连接 ID；正式运行前必须替换 |
 | `mode` | `fire` | `fire` 或 `strength` |
 | `strength_per_percent` | `2.0` | 每扣 1% 血对应的强度 |
@@ -379,7 +421,7 @@ Windows 应用商店的 `python.exe` 可能只是占位程序。用 `where.exe p
 
 **端口被占用**
 
-修改 `bridge.port` 与对应的防火墙/快捷方式；视觉模块会自动读取同一个 `config.json`。如果 DGHub 端口不是 8080，修改 `dghub.base_url`。
+修改 `bridge.port` 与对应的防火墙/快捷方式；视觉模块会自动读取同一个 `config.json`。如果 DGHub 的 `config.yaml` 端口不是默认的 8920，修改 `dghub.base_url`。
 
 **日志在哪里**
 
