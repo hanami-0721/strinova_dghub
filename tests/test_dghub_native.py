@@ -2,6 +2,7 @@ import unittest
 
 from dghub_native import (
     NativeDGHubError,
+    candidate_base_urls,
     clamp_pct,
     make_trigger_payload,
     raw_strength_to_pct,
@@ -26,6 +27,15 @@ class NativeMappingTests(unittest.TestCase):
         self.assertEqual(clamp_pct(-1), 0.0)
         self.assertEqual(clamp_pct(101), 100.0)
         self.assertEqual(clamp_pct(42.5), 42.5)
+
+    def test_candidate_base_urls_include_common_native_ports(self) -> None:
+        candidates = candidate_base_urls("http://127.0.0.1:8001")
+        self.assertEqual(candidates[0], "http://127.0.0.1:8001")
+        self.assertIn("http://127.0.0.1:8000", candidates)
+
+        candidates = candidate_base_urls("http://127.0.0.1:8000")
+        self.assertEqual(candidates[0], "http://127.0.0.1:8000")
+        self.assertIn("http://127.0.0.1:8001", candidates)
 
     def test_trigger_delta_is_relative_to_baseline(self) -> None:
         payload = make_trigger_payload(

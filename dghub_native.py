@@ -29,9 +29,45 @@ from websockets.sync.client import connect
 
 LOG = logging.getLogger("dghub-native")
 
+# 原生 DGHub 的 API 端口并不总是固定的：桌面程序会占用可用的 8000/8001。
+# 下面两个端口作为自动探测候选；config 里的 base_url 是首选。
+NATIVE_DEFAULT_PORTS = (8000, 8001)
+
 
 class NativeDGHubError(RuntimeError):
     """原生 DGHub 插件连接或指令发送失败。"""
+
+
+def candidate_base_urls(configured: str) -> list[str]:
+    """生成原生 DGHub 的候选 base_url，首选使用配置里的地址。"""
+    configured = configured.rstrip("/")
+    parsed = urlparse(configured)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return [configured]
+    host = parsed.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    candidates = [configured]
+    for port in NATIVE_DEFAULT_PORTS:
+        url = f"{parsed.scheme}://{host}:{port}"
+        if url not in candidates:
+            candidates.append(url)
+    return candidates
+
+
+def discover_native_base_url(configured: str, timeout: float = 1.0) -> str:
+    """探测原生 DGHub API 的实际端口，返回第一个能响应 /api/status 的地址。"""
+    configured = configured.rstrip("/")
+    for candidate in candidate_base_urls(configured):
+        try:
+            response = requests.get(f"{candidate}/api/status", timeout=timeout)
+            data = response.json() if response.status_code == 200 else None
+        except (requests.RequestException, ValueError):
+            continue
+        if isinstance(data, dict) and "connected" in data and "device_type" in data:
+            return candidate
+    # 探测失败时仍然返回配置地址，让后续错误信息指向用户配置的位置。
+    return configured
 
 
 def clamp_pct(value: float) -> float:
@@ -182,6 +218,8 @@ class NativeDGHubClient:
         delay = 0.5
         while not self._stop.is_set():
             try:
+                # DGHub 重启后可能因为 8000/8001 占用情况换端口；每次重连前重新探测。
+                self.base_url = discover_native_base_url(self.base_url, timeout=min(self.timeout, 1.0))
                 token = self._fetch_token()
                 ws_url = self._ws_url(token)
                 with connect(
@@ -345,8 +383,14 @@ class NativeDGHubClient:
     # ------------------------------------------------------------------
     def get_game(self) -> dict[str, Any]:
         """供 bridge 的 /health 和启动检查读取 DGHub 当前状态。"""
-        response = requests.get(self._api_url("/api/status"), timeout=self.timeout)
-        response.raise_for_status()
+        try:
+            response = requests.get(self._api_url("/api/status"), timeout=self.timeout)
+            response.raise_for_status()
+        except requests.RequestException:
+            # 端口变化时主动探测一次，避免 /health 一直失败。
+            self.base_url = discover_native_base_url(self.base_url, timeout=min(self.timeout, 1.0))
+            response = requests.get(self._api_url("/api/status"), timeout=self.timeout)
+            response.raise_for_status()
         status = response.json()
         max_strength = self._channel_max_strength()
         baseline_raw = self._baseline_pct / 100.0 * max_strength
@@ -482,7 +526,7 @@ def check_native_dghub(config: dict[str, Any]) -> int:
     """只读检查原生 DGHub：状态、版本、可用预设。不会触发输出。"""
     dghub = config["dghub"]
     timeout = float(config["bridge"]["timeout_s"])
-    base_url = dghub["base_url"].rstrip("/")
+    base_url = discover_native_base_url(dghub["base_url"].rstrip("/"), timeout=timeout)
     try:
         status = requests.get(f"{base_url}/api/status", timeout=timeout).json()
         version = requests.get(f"{base_url}/api/version", timeout=timeout).json()

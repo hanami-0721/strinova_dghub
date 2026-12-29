@@ -28,7 +28,7 @@
               │ gamehub: v2 HTTP API
               ▼
 ┌────────────────────────────┐
-│ DGHub 原生 8001 / GameHub 8920│
+│ DGHub 原生 8000/8001 / GameHub 8920│
 └─────────────┬──────────────┘
               ▼
           DG-Lab 电击器
@@ -57,7 +57,7 @@
 
 - Windows 10/11（截屏和前台窗口检测使用 Windows API）
 - Python 3.10 及以上
-- DGHub 已启动（原生 DGHub 默认端口 8001；Game Hub 默认端口 8920），郊狼主机已连接
+- DGHub 已启动（原生 DGHub API 端口为 8000 或 8001，桥接器会自动探测；Game Hub 默认端口 8920），郊狼主机已连接
 - 原生 DGHub 不需要 `clientId`；项目桥接器会以远程插件身份自动接入
 - 《卡拉彼丘》以**无边框窗口或窗口模式**运行，HUD 血条不能被其他窗口遮挡
 - 运行 `calibrate.py` 时需要桌面会话（OpenCV 预览窗口）
@@ -100,20 +100,20 @@ python -m pip install -r requirements.txt
 
 | `dghub.backend` | DGHub 类型 | 默认 `base_url` | 身份/鉴权 |
 | --- | --- | --- | --- |
-| `native`（默认） | dghub.top 原生 DGHub 2.x | `http://127.0.0.1:8001` | 远程插件 `plugin_id` + 会话 token，**没有 clientId** |
+| `native`（默认） | dghub.top 原生 DGHub 2.x | `http://127.0.0.1:8000`（8000/8001 自动探测） | 远程插件 `plugin_id` + 会话 token，**没有 clientId** |
 | `gamehub` | hyperzlib 的 DG-Lab Coyote Game Hub | `http://127.0.0.1:8920` | `/api/v2/game/{clientId}`，需要 `client_id` |
 
 ### A. 使用原生 DGHub（默认，本项目当前配置）
 
 原生 DGHub 没有 `clientId`。它的第三方接入方式是“插件模式”：
-`dghub.py` 启动后会从 `http://127.0.0.1:8001/api/plugins/_session_token`
-取得一次性会话 token，然后以远程插件身份连接
-`ws://127.0.0.1:8001/ws/plugin`，通过 `trigger` 消息触发强度与波形。
+`dghub.py` 启动后会探测原生 DGHub 的实际 API 端口（8000 或 8001），
+从 `/api/plugins/_session_token` 取得一次性会话 token，然后以远程插件身份连接
+`ws://127.0.0.1:<实际端口>/ws/plugin`，通过 `trigger` 消息触发强度与波形。
 插件 ID 和 preset 在 `config.json` 的 `dghub.native` 中配置。
 
 1. 启动原生 DGHub（dghub.top 的 DGHub 2.x），确认郊狼主机在 DGHub 中显示已连接。
    - Windows 原生版通常把程序装在 `%LOCALAPPDATA%\Programs\DGHub`，数据/缓存在 `%LOCALAPPDATA%\DGHub`。
-   - DGHub 默认 API 端口是 **8001**（不是 Game Hub 的 8920）。
+   - 原生 DGHub 的 API 端口通常是 **8000 或 8001**（取决于端口占用情况，桥接器会自动探测，不是 Game Hub 的 8920）。
 2. 检查设备状态：
 
 ```powershell
@@ -127,7 +127,7 @@ python -m pip install -r requirements.txt
 ```json
 "dghub": {
   "backend": "native",
-  "base_url": "http://127.0.0.1:8001",
+  "base_url": "http://127.0.0.1:8000",
   "native": {
     "plugin_id": "strinova_dghub",
     "preset": "CS2-受伤",
@@ -350,7 +350,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8891/panic -Headers @{ "X-B
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `backend` | `native` | `native`（dghub.top 原生 DGHub）或 `gamehub`（hyperzlib Game Hub） |
-| `base_url` | `http://127.0.0.1:8001` | DGHub 地址；`native` 用 8001，`gamehub` 通常用 8920 |
+| `base_url` | `http://127.0.0.1:8000` | DGHub 地址；`native` 用 8000/8001（自动探测），`gamehub` 通常用 8920 |
 | `client_id` | `REPLACE_ME` | 仅 `gamehub` 使用；`native` 后端不使用 clientId |
 | `native.plugin_id` | `strinova_dghub` | 原生 DGHub 远程插件 ID，必须匹配 `^[a-z][a-z0-9_-]{1,31}$` |
 | `native.plugin_name` | `Strinova DGHub` | 原生 DGHub 插件显示名 |
@@ -462,7 +462,7 @@ Windows 应用商店的 `python.exe` 可能只是占位程序（常见表现为�
 
 先运行 `.\.venv\Scripts\python.exe dghub.py --check`：
 
-- `native`：确认 DGHub 原生程序已启动、`base_url` 是 `http://127.0.0.1:8001`、设备 `connected=true`。桥接器连不上时查看日志中的 `DGHub 原生插件连接失败`；DGHub 重启后会自动重连。`/health` 中应能看到 `backend: "native"`、`plugin_id` 和 `reachable: true`。
+- `native`：确认 DGHub 原生程序已启动、设备 `connected=true`。原生 API 端口可能是 8000 或 8001，桥接器会自动探测；也可以把 `dghub.base_url` 指向实际端口。桥接器连不上时查看日志中的 `DGHub 原生插件连接失败`；DGHub 重启或切换端口后会自动重连。`/health` 中应能看到 `backend: "native"`、`plugin_id` 和 `reachable: true`。
 - `gamehub`：确认 DGHub 已启动、`client_id` 是当前游戏连接的 ID、`base_url` 端口正确。
 
 DGHub 不可达时桥接器仍会启动，但事件会返回 502。
@@ -482,7 +482,7 @@ DGHub 不可达时桥接器仍会启动，但事件会返回 502。
 
 **端口被占用**
 
-修改 `bridge.port` 与对应的防火墙/快捷方式；视觉模块会自动读取同一个 `config.json`。原生 DGHub 默认端口 8001；Game Hub 默认端口 8920，若其 `config.yaml` 端口不同则修改 `dghub.base_url`。
+修改 `bridge.port` 与对应的防火墙/快捷方式；视觉模块会自动读取同一个 `config.json`。原生 DGHub 的 API 端口为 8000 或 8001，桥接器会自动探测；Game Hub 默认端口 8920，若其 `config.yaml` 端口不同则修改 `dghub.base_url`。
 
 **日志在哪里**
 

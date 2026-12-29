@@ -68,7 +68,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # native：dghub.top 的原生 DGHub 2.x（插件 token + WebSocket trigger）
         # gamehub：hyperzlib/DG-Lab-Coyote-Game-Hub（/api/v2/game/{clientId}）
         "backend": "native",
-        "base_url": "http://127.0.0.1:8001",
+        "base_url": "http://127.0.0.1:8000",
         # 仅 gamehub 后端使用；native 后端用 native.plugin_id 作为身份。
         "client_id": "REPLACE_ME",
         # native 后端的远程插件身份与触发参数。

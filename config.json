@@ -33,7 +33,7 @@
   },
   "dghub": {
     "backend": "native",
-    "base_url": "http://127.0.0.1:8001",
+    "base_url": "http://127.0.0.1:8000",
     "client_id": "REPLACE_ME",
     "native": {
       "plugin_id": "strinova_dghub",
