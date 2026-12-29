@@ -41,6 +41,22 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             validate_config(cfg)
 
+    def test_native_backend_defaults(self) -> None:
+        self.assertEqual(self.cfg["dghub"]["backend"], "native")
+        self.assertEqual(self.cfg["dghub"]["native"]["plugin_id"], "strinova_dghub")
+
+    def test_rejects_invalid_native_plugin_id(self) -> None:
+        cfg = copy.deepcopy(self.cfg)
+        cfg["dghub"]["native"]["plugin_id"] = "Bad Plugin!"
+        with self.assertRaises(ConfigError):
+            validate_config(cfg)
+
+    def test_rejects_invalid_native_channel(self) -> None:
+        cfg = copy.deepcopy(self.cfg)
+        cfg["dghub"]["native"]["channel"] = "c"
+        with self.assertRaises(ConfigError):
+            validate_config(cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

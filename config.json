@@ -32,8 +32,17 @@
     "queue_size": 100
   },
   "dghub": {
-    "base_url": "http://127.0.0.1:8920",
+    "backend": "native",
+    "base_url": "http://127.0.0.1:8001",
     "client_id": "REPLACE_ME",
+    "native": {
+      "plugin_id": "strinova_dghub",
+      "plugin_name": "Strinova DGHub",
+      "plugin_version": "0.1.0",
+      "preset": "CS2-受伤",
+      "channel": "a",
+      "label": "Strinova HP"
+    },
     "mode": "fire",
     "strength_per_percent": 2.0,
     "min_strength": 1,

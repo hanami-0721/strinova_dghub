@@ -269,6 +269,7 @@ class BridgeController:
         self.bridge_cfg = config["bridge"]
         self.dghub_cfg = config["dghub"]
         self.safety = config["safety"]
+        self.backend = self.dghub_cfg.get("backend", "gamehub")
         self._client = client
         self.dry_run = bool(dry_run or self.dghub_cfg["dry_run"])
         self._clock = clock
@@ -588,6 +589,7 @@ class BridgeController:
                 "ok": True,
                 "paused": self.paused,
                 "dry_run": self.dry_run,
+                "backend": self.backend,
                 "mode": self.dghub_cfg["mode"],
                 "max_strength": self.dghub_cfg["max_strength"],
                 "last_event": self._last_event,
@@ -603,7 +605,8 @@ class BridgeController:
                 game = self._client.get_game()
                 info["dghub"] = {
                     "reachable": True,
-                    "client_id": self._client.client_id,
+                    "client_id": getattr(self._client, "client_id", None),
+                    "plugin_id": getattr(self._client, "plugin_id", None),
                     "client_strength": game.get("clientStrength"),
                     "strength_config": game.get("strengthConfig"),
                     "current_pulse_id": game.get("currentPulseId"),
@@ -747,7 +750,9 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
 
         try:
             result = controller.handle_event(event)
-        except DGHubError as exc:
+        except RuntimeError as exc:
+            # DGHubError 和原生后端的 NativeDGHubError 都是 RuntimeError：
+            # 表示 DGHub/设备侧失败，返回 502，而不是 500。
             LOG.error("处理 %s 事件失败: %s", event["type"], exc)
             self._send_json(502, {"ok": False, "error": str(exc)})
             return
@@ -816,10 +821,16 @@ def main(argv: list[str] | None = None) -> int:
 
     dghub = config["dghub"]
     bridge_cfg = config["bridge"]
+    backend = dghub.get("backend", "gamehub")
     client_id = dghub["client_id"].strip()
 
     # --check 是只读检查：不监听端口，也不发送电击。
     if args.check:
+        if backend == "native":
+            # 原生 DGHub 没有 clientId，检查接口也不需要插件 token。
+            from dghub_native import check_native_dghub
+
+            return check_native_dghub(config)
         if is_placeholder_client_id(client_id):
             LOG.error("请先把 config.json 的 dghub.client_id 改成 DGHub 中实际的 clientId")
             return 2
@@ -827,22 +838,40 @@ def main(argv: list[str] | None = None) -> int:
 
     # dry_run 为 True 时不创建 DGHub 客户端，所有动作只写日志。
     dry_run = bool(args.dry_run or dghub["dry_run"])
-    client: DGHubClient | None = None
+    client: Any = None
     if not dry_run:
-        # 真实模式必须有真实 clientId；占位值直接拒绝启动，避免误操作。
-        if is_placeholder_client_id(client_id):
-            LOG.error("请先把 config.json 的 dghub.client_id 改成 DGHub 中实际的 clientId（或先用 --dry-run）")
-            return 2
-        client = DGHubClient(dghub["base_url"], client_id, timeout=bridge_cfg["timeout_s"])
-        # 启动清理：按配置归零随机强度/基础强度，并检查/设置波形。
-        try:
-            prepare_dghub(config, client)
-        except DGHubError as exc:
-            LOG.warning(
-                "启动时无法准备 DGHub: %s；桥接器仍会启动，但请先启动/修复 DGHub，"
-                "否则事件会返回 502。若 DGHub 之后才启动，建议重启桥接器以完成归零和波形检查。",
-                exc,
+        if backend == "native":
+            from dghub_native import NativeDGHubClient, NativeDGHubError, prepare_native_dghub
+
+            # 原生 DGHub：创建一个远程插件连接，给它一个固定 plugin_id。
+            client = NativeDGHubClient(
+                dghub["base_url"],
+                dghub["native"],
+                timeout=bridge_cfg["timeout_s"],
             )
+            try:
+                prepare_native_dghub(config, client)
+            except NativeDGHubError as exc:
+                LOG.warning(
+                    "启动时无法准备 DGHub native: %s；桥接器仍会启动，"
+                    "原生插件线程会继续重连，连接恢复后可继续使用",
+                    exc,
+                )
+        else:
+            # 真实模式必须有真实 clientId；占位值直接拒绝启动，避免误操作。
+            if is_placeholder_client_id(client_id):
+                LOG.error("请先把 config.json 的 dghub.client_id 改成 DGHub 中实际的 clientId（或先用 --dry-run）")
+                return 2
+            client = DGHubClient(dghub["base_url"], client_id, timeout=bridge_cfg["timeout_s"])
+            # 启动清理：按配置归零随机强度/基础强度，并检查/设置波形。
+            try:
+                prepare_dghub(config, client)
+            except DGHubError as exc:
+                LOG.warning(
+                    "启动时无法准备 DGHub: %s；桥接器仍会启动，但请先启动/修复 DGHub，"
+                    "否则事件会返回 502。若 DGHub 之后才启动，建议重启桥接器以完成归零和波形检查。",
+                    exc,
+                )
 
     controller = BridgeController(config, client, dry_run=dry_run)
     # 绑定本机端口；配置校验已经保证 host 是回环地址。
@@ -855,10 +884,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     LOG.info(
-        "桥接器已启动：http://%s:%s%s（dry_run=%s, mode=%s, max_strength=%s）",
+        "桥接器已启动：http://%s:%s%s（backend=%s, dry_run=%s, mode=%s, max_strength=%s）",
         bridge_cfg["host"],
         bridge_cfg["port"],
         bridge_cfg["path"],
+        backend,
         dry_run,
         dghub["mode"],
         dghub["max_strength"],

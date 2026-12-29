@@ -1,6 +1,11 @@
 # 卡拉彼丘 × DGHub 实时电击惩罚
 
-通过屏幕视觉实时读取《卡拉彼丘 / Strinova》角色血条，检测到扣血后通过本地 HTTP 桥接器调用 [DG-Lab Coyote Game Hub（DGHub）](https://github.com/hyperzlib/DG-Lab-Coyote-Game-Hub) 的 v2 插件接口，驱动电击器给出对应强度的电击；可选在回血时降低强度。
+通过屏幕视觉实时读取《卡拉彼丘 / Strinova》角色血条，检测到扣血后通过本地 HTTP 桥接器驱动电击器给出对应强度的电击；可选在回血时降低强度。
+
+本项目支持两种 DGHub 后端：
+
+- **`native`（默认）**：dghub.top 的原生 DGHub 2.x，使用“插件会话 token + WebSocket trigger”，**不需要 clientId**；
+- **`gamehub`**：hyperzlib 的 [DG-Lab Coyote Game Hub](https://github.com/hyperzlib/DG-Lab-Coyote-Game-Hub)，使用 `/api/v2/game/{clientId}` 接口。
 
 > **安全警告**
 > 本项目会驱动电击设备。请务必先用 `--dry-run` 验证识别与换算，再从低强度开始测试；遵守设备与 DGHub 的强度上限，设置好紧急停止方式。出现疼痛、不适或任何异常时立即停止使用。不要用于医疗用途，不要在驾驶或操作机械时使用，未成年人、孕期或有心脏疾病等情况请勿使用。
@@ -19,10 +24,11 @@
 │ dghub.py（本地事件桥接器）     │
 │ 校验 → 去重 → 限流 → 安全上限   │
 └─────────────┬──────────────┘
-              │ DGHub v2 HTTP API
+              │ native: WebSocket trigger
+              │ gamehub: v2 HTTP API
               ▼
 ┌────────────────────────────┐
-│ DGHub 127.0.0.1:8920       │
+│ DGHub 原生 8001 / GameHub 8920│
 └─────────────┬──────────────┘
               ▼
           DG-Lab 电击器
@@ -40,7 +46,8 @@
 | [`config.py`](config.py) | 默认配置、JSON 校验、日志初始化 |
 | [`hpdetect.py`](hpdetect.py) | HSV 掩码、血条比例计算、血量变化状态机 |
 | [`vision.py`](vision.py) | 截屏主循环、前台窗口检测、事件发送 |
-| [`dghub.py`](dghub.py) | 本地 HTTP 桥接器、DGHub 客户端、安全控制 |
+| [`dghub.py`](dghub.py) | 本地 HTTP 桥接器、安全控制，按 `backend` 选择后端 |
+| [`dghub_native.py`](dghub_native.py) | 原生 DGHub 的远程插件客户端（token + WebSocket trigger） |
 | [`calibrate.py`](calibrate.py) | 交互式标定工具 |
 | [`winutil.py`](winutil.py) | Windows DPI 感知、前台窗口读取 |
 | [`requirements.txt`](requirements.txt) | Python 依赖 |
@@ -50,7 +57,8 @@
 
 - Windows 10/11（截屏和前台窗口检测使用 Windows API）
 - Python 3.10 及以上
-- DGHub 已启动，郊狼主机已连接，并已在 DGHub 中点击“启动输出”
+- DGHub 已启动（原生 DGHub 默认端口 8001；Game Hub 默认端口 8920），郊狼主机已连接
+- 原生 DGHub 不需要 `clientId`；项目桥接器会以远程插件身份自动接入
 - 《卡拉彼丘》以**无边框窗口或窗口模式**运行，HUD 血条不能被其他窗口遮挡
 - 运行 `calibrate.py` 时需要桌面会话（OpenCV 预览窗口）
 
@@ -71,77 +79,88 @@ python -m pip install -r requirements.txt
 & "C:\Users\<你的用户名>\AppData\Local\Python\pythoncore-3.14-64\python.exe" --version
 ```
 
-## 第一步：准备 DGHub 并连接郊狼主机
+## 第一步：准备 DGHub
 
-本项目**不直接通过蓝牙连接电击器**，而是通过 HTTP 控制 DGHub；实体设备与 DGHub 的连接要先在 DGHub 中完成。
+本项目**不直接通过蓝牙连接电击器**，而是先让 DGHub 连接郊狼主机，再由 `dghub.py` 控制 DGHub。
 
-### 1. 安装并启动 DGHub
+### 两种后端
 
-1. 从 [DGHub Releases](https://github.com/hyperzlib/DG-Lab-Coyote-Game-Hub/releases) 下载 Windows 发行包（如 `coyote-game-hub-windows-amd64-dist.zip`）。
-2. 解压后运行 `start.bat`。
-3. 在浏览器打开 `http://localhost:8920`（DGHub 官方默认端口）。
-   - 同目录 `config.yaml` 的 `port` 字段如果被改过，以该值为准；本项目的 `dghub.base_url` 必须与它一致。
-4. 建议使用 Chrome 或 Edge 访问控制面板，因为 DGHub 的蓝牙直连依赖 Web Bluetooth。
+| `dghub.backend` | DGHub 类型 | 默认 `base_url` | 身份/鉴权 |
+| --- | --- | --- | --- |
+| `native`（默认） | dghub.top 原生 DGHub 2.x | `http://127.0.0.1:8001` | 远程插件 `plugin_id` + 会话 token，**没有 clientId** |
+| `gamehub` | hyperzlib 的 DG-Lab Coyote Game Hub | `http://127.0.0.1:8920` | `/api/v2/game/{clientId}`，需要 `client_id` |
 
-### 2. 连接实体电击器
+### A. 使用原生 DGHub（默认，本项目当前配置）
 
-以下两种方式二选一。设备同一时间通常只能被一个蓝牙中心连接，连接前请先断开手机 App 或另一个控制端。
+原生 DGHub 没有 `clientId`。它的第三方接入方式是“插件模式”：
+`dghub.py` 启动后会从 `http://127.0.0.1:8001/api/plugins/_session_token`
+取得一次性会话 token，然后以远程插件身份连接
+`ws://127.0.0.1:8001/ws/plugin`，通过 `trigger` 消息触发强度与波形。
+插件 ID 和 preset 在 `config.json` 的 `dghub.native` 中配置。
 
-#### 方式 A：电脑蓝牙直连（推荐，延迟最低）
-
-1. 长按郊狼主机电源键开机，确认设备电量并连接好电极线。
-2. 打开 Windows 蓝牙，确保电脑蓝牙适配器支持 BLE（蓝牙 4.0+）。
-3. 在 DGHub 控制面板顶部点击 **“连接设备”**。
-4. 切换到 **“蓝牙连接郊狼”** 标签页：
-   - 郊狼 3.0：点击 **“连接郊狼 3.0”**，设备广播名通常为 `47L121000`；
-   - 郊狼 2.0：点击 **“连接郊狼 2.0”**，设备广播名通常为 `D-LAB ESTIM01`。
-5. 在浏览器弹出的蓝牙选择框中选择对应设备并确认。DGHub 顶部状态变为 **“已连接”** 即成功。
-   - 一般不需要先在 Windows“设置 → 蓝牙”中手动配对；如果搜索不到，先关闭手机蓝牙/App，再重新扫描。
-   - Firefox 不支持 Web Bluetooth，请改用 Chrome 或 Edge。
-
-#### 方式 B：通过 DG-LAB App 扫码（电脑没有蓝牙时使用）
-
-1. 手机安装 DG-LAB 官方 App，先用手机通过蓝牙连接郊狼主机。
-2. 确保手机和电脑连接到同一个局域网（同一 Wi-Fi）。
-3. 在 DGHub 中点击 **“连接设备”**，切换到 **“连接 DG-Lab”** 标签页。
-4. 在该页面的“连接地址”下拉框中选择手机可以访问的地址（通常是 `192.168.x.x`），然后用 DG-LAB App 扫描二维码完成 SOCKET/扫码连接。
-5. 连接成功后，DGHub 同样显示 **“已连接”**。
-
-> “通过客户端ID连接”标签页用于连接已经知道的客户端或恢复之前的连接，不是第一次连接硬件用的入口。
-
-### 3. 设置输出并取得 clientId
-
-1. 在 DGHub 的 **“强度配置”** 页把基础强度、随机强度和一键开火强度限制设低；在蓝牙连接面板或 DG-LAB App 中设置较低的 A/B 强度上限。
-   - 电极接在 A 通道时保持默认即可；如果接在 B 通道，需要在“强度配置”中启用 **B 通道** 并设置强度倍数，否则 B 通道不会输出。
-2. 在 **“波形配置”** 页选择一个波形，然后点击顶部的 **“启动输出”**。首次使用建议先在 DGHub 界面确认能正常输出，再用本项目接入。
-3. 连接成功后，点击顶部 **“连接信息”**，复制其中的 **“客户端ID”**（一串 UUID）。这个 ID 才是本项目需要的 `client_id`。
-   - 连接对话框里的“当前客户端ID”和“连接信息”里的“客户端ID”是同一个值。
-   - “游戏连接码”形如 `clientId@http://...`，本项目只需要其中的 `clientId` 部分。
-
-### 4. 配置项目
-
-```json
-"dghub": {
-  "base_url": "http://127.0.0.1:8920",
-  "client_id": "在 DGHub“连接信息”中看到的客户端ID"
-}
-```
-
-然后检查连接：
+1. 启动原生 DGHub（dghub.top 的 DGHub 2.x），确认郊狼主机在 DGHub 中显示已连接。
+   - Windows 原生版通常把程序装在 `%LOCALAPPDATA%\Programs\DGHub`，数据/缓存在 `%LOCALAPPDATA%\DGHub`。
+   - DGHub 默认 API 端口是 **8001**（不是 Game Hub 的 8920）。
+2. 检查设备状态：
 
 ```powershell
 python dghub.py --check
 ```
 
-该命令只读取 DGHub 状态，不发送电击。输出中应能看到 `strengthConfig`、`clientStrength`、`currentPulseId` 和波形列表。若输出报错，先不要把桥接器切到真实模式，先按上面的步骤确认 DGHub 已连接、`client_id` 正确、端口一致。
+正常输出应包含 `connected: true`、`device_type: "v2"` 或 `"v3"`、`strength_a` / `strength_b` 以及 `max_strength_a` / `max_strength_b`。该命令只读取接口，不触发输出，也不会连接为插件。
 
-默认情况下，真实启动桥接器时会：
+3. 在 `config.json` 中确认：
 
-- 把 `randomStrength` 归零（`zero_random_strength: true`）；
-- 把基础强度归零（`reset_strength_on_start: true`）；
-- 若设置了 `pulse_id`，切换为指定波形。
+```json
+"dghub": {
+  "backend": "native",
+  "base_url": "http://127.0.0.1:8001",
+  "native": {
+    "plugin_id": "strinova_dghub",
+    "preset": "CS2-受伤",
+    "channel": "a"
+  }
+}
+```
 
-这样能保证每次测试从 0 开始、强度可预测。如果你不希望程序改动这些 DGHub 设置，请把对应布尔项改为 `false`。
+- `client_id` 和 `base_url` 的 8920 只属于 `gamehub` 后端；`native` 下 `client_id` 可以保留占位值。
+- `native.preset` 必须是 DGHub 中存在的波形预设名；`--check` 会返回 `preset_exists`。
+- `native.channel` 只能是 `a`、`b`、`both`。默认 `a`；电极接在 B 通道就改成 `b`，双通道改成 `both`。
+- 原生 DGHub 的强度是“设备最大强度的百分比”。本项目 `max_strength=20` 会按当前 DGHub 最大强度换算；例如 DGHub 最大强度 200 时，20 会下发为 10%。建议在 DGHub 中把 A/B 最大强度也设成项目允许的上限（例如 20 或 40）作为额外保护。
+
+4. 启动桥接器：
+
+```powershell
+python dghub.py
+```
+
+桥接器会作为名为 `strinova_dghub` 的远程插件出现在 DGHub 的插件状态中。它启动时会读取 `device_info`，并在 `reset_strength_on_start: true` 时把插件 baseline 归零；不需要像 Game Hub 那样额外点击“启动输出”。
+
+5. 如果 `dghub.py` 启动时 DGHub 尚未运行，桥接器仍会启动，原生插件线程会按退避策略重连；DGHub 接通后可在 `/health` 看到 `plugin_id` 和 `reachable: true`。
+
+### B. 使用 hyperzlib Game Hub（可选）
+
+如果改用 [DG-Lab-Coyote-Game-Hub](https://github.com/hyperzlib/DG-Lab-Coyote-Game-Hub)：
+
+1. 下载 Windows 发行包，解压运行 `start.bat`，浏览器打开 `http://localhost:8920`（Chrome/Edge，因为蓝牙直连依赖 Web Bluetooth）。
+2. 在“连接设备”对话框中：
+   - 蓝牙直连：选择“蓝牙连接郊狼”，郊狼 3.0 名称为 `47L121000`，郊狼 2.0 名称为 `D-LAB ESTIM01`；
+   - 没有电脑蓝牙：用 DG-LAB App 扫码连接。
+3. 选择波形并点击顶部“启动输出”，在“连接信息”里复制 **客户端ID**。
+4. 修改配置：
+
+```json
+"dghub": {
+  "backend": "gamehub",
+  "base_url": "http://127.0.0.1:8920",
+  "client_id": "在 DGHub“连接信息”中看到的客户端ID",
+  "pulse_id": null
+}
+```
+
+5. 再运行 `python dghub.py --check`。Game Hub 后端启动时默认还会把 `randomStrength` 和基础强度归零，并可按 `pulse_id` 切换波形。
+
+> 两种后端不要同时使用；先确定 `dghub.backend`，再启动桥接器。
 
 ## 第二步：标定血条
 
@@ -202,7 +221,7 @@ python vision.py --dry-run --delay 3
 
 ## 第四步：正式运行
 
-1. 确认 DGHub 已连接，波形已选择，强度上限设得足够低。
+1. 确认 DGHub 已连接、设备已上线、强度上限设得足够低；原生 DGHub 还要确认 `native.preset` 存在。
 2. 终端 A：
 
 ```powershell
@@ -217,8 +236,12 @@ python vision.py --delay 3
 
 4. 切回游戏。扣血时桥接器会调用 DGHub：
 
-   - 默认 `fire` 模式：调用 `POST /api/v2/game/{clientId}/action/fire`，按扣血比例触发一次电击；
-   - `strength` 模式：调用 `POST /api/v2/game/{clientId}/strength` 做基础强度加减。
+   - 默认 `fire` 模式：
+     - `native`：通过 WebSocket 发送 `trigger`（rollback，`preset` 为配置的预设），按扣血比例触发一次电击；
+     - `gamehub`：调用 `POST /api/v2/game/{clientId}/action/fire`。
+   - `strength` 模式：
+     - `native`：用 permanent `trigger` 调整插件 baseline；
+     - `gamehub`：调用 `POST /api/v2/game/{clientId}/strength` 做基础强度加减。
 
 ### 紧急停止
 
@@ -237,7 +260,8 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8891/panic -Headers @{ "X-B
   调用后桥接器会暂停处理所有事件，并尽力把基础强度归零；重新启用需要重启桥接器。
 
 - 在视觉模块或桥接器窗口按 `Ctrl+C`。桥接器退出时会把基础强度归零；视觉模块退出时会发送 `session_end`，桥接器收到后也会归零。
-- DGHub 的 `action/fire` 接口没有文档化的“取消开火”接口；如果正在执行一次性开火，最直接的方式是通过 DGHub 界面停止输出或切断设备电源。默认单次开火只有 800ms。
+- DGHub 的 `action/fire`（Game Hub）和原生 `trigger` 都没有文档化的“立即取消”接口；如果正在执行一次性触发，最直接的方式是通过 DGHub 界面暂停/断开输出或切断设备电源。原生触发的默认时长为 800ms。
+- 原生 DGHub 的 `/panic` 会把插件 baseline 归零并暂停桥接器处理事件，但已经发出的一次性 `trigger` 仍会在自己的 duration 内结束。
 
 ## 惩罚模式与换算
 
@@ -245,22 +269,22 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8891/panic -Headers @{ "X-B
 
 ### `fire`（默认，推荐）
 
-每次血量变化事件触发一次 `action/fire`：
+每次血量变化事件触发一次电击：
 
 - 扣血：`delta_percent = min(|delta| × 100, max_delta_percent)`；
 - 目标强度：`round(delta_percent × strength_per_percent)`，再限制在 `[min_strength, max_strength]`；
-- 触发：`strength=目标强度`、`time=fire_duration_ms`、`override=fire_override`；
-- 回血事件在 `fire` 模式下被忽略（一次性开火没有“减强度”的概念）；
-- 如果 `pulse_id` 为空，使用 DGHub 当前波形。
+- `gamehub`：请求 `POST /api/v2/game/{clientId}/action/fire`，携带 `strength`、`time=fire_duration_ms`、`override=fire_override`；`pulse_id` 为空时使用当前波形；
+- `native`：把“目标强度 / 设备最大强度”换算为百分比，发送 `trigger`（`strength_mode=rollback`、`duration_s=fire_duration_ms/1000`、`preset=native.preset`、`channel=native.channel`）；
+- 回血事件在 `fire` 模式下被忽略（一次性开火没有“减强度”的概念）。
 
-`fire_override: true` 表示新开火会重置计时而不是叠加时长，建议保持 `true`。
+`fire_override: true` 只影响 `gamehub` 后端，表示新开火会重置计时而不是叠加时长，建议保持 `true`。
 
 ### `strength`
 
-- 扣血：调用强度 `add`，增加量同上，并读取当前基础强度，保证不超过 `max_strength`；
-- 回血：当 `heal_reduces: true` 时调用强度 `sub`，减量同样换算，且不超过当前基础强度；
+- `gamehub`：扣血调用强度 `add`，回血在 `heal_reduces: true` 时调用 `sub`；每次读取当前基础强度并保证不超过 `max_strength`。
+- `native`：用 `trigger(action=strength, strength_mode=permanent)` 调整插件 baseline；扣血为增加、回血为减少。
 - `reset_strength_on_start`、`reset_on_session_end`、`reset_strength_on_exit` 控制何时归零；
-- 桥接器启动时还会检查当前基础强度，避免残留。
+- 桥接器启动时还会检查当前基础强度（原生为插件 baseline），避免残留。
 
 ### 事件节奏与重生保护
 
@@ -312,22 +336,29 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8891/panic -Headers @{ "X-B
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `base_url` | `http://127.0.0.1:8920` | DGHub 地址，必须与 DGHub 的 `config.yaml` 中 `port` 一致 |
-| `client_id` | `REPLACE_ME` | 游戏连接 ID；正式运行前必须替换 |
+| `backend` | `native` | `native`（dghub.top 原生 DGHub）或 `gamehub`（hyperzlib Game Hub） |
+| `base_url` | `http://127.0.0.1:8001` | DGHub 地址；`native` 用 8001，`gamehub` 通常用 8920 |
+| `client_id` | `REPLACE_ME` | 仅 `gamehub` 使用；`native` 后端不使用 clientId |
+| `native.plugin_id` | `strinova_dghub` | 原生 DGHub 远程插件 ID，必须匹配 `^[a-z][a-z0-9_-]{1,31}$` |
+| `native.plugin_name` | `Strinova DGHub` | 原生 DGHub 插件显示名 |
+| `native.plugin_version` | `0.1.0` | 原生 DGHub 插件版本 |
+| `native.preset` | `CS2-受伤` | 原生 DGHub 触发的波形预设名，必须存在于 DGHub |
+| `native.channel` | `a` | 原生 DGHub 触发通道：`a` / `b` / `both` |
+| `native.label` | `Strinova HP` | 原生 DGHub 事件标签 |
 | `mode` | `fire` | `fire` 或 `strength` |
 | `strength_per_percent` | `2.0` | 每扣 1% 血对应的强度 |
 | `min_strength` | `1` | 单次强度下限 |
 | `max_strength` | `20` | 单次/基础上限 |
 | `max_delta_percent` | `20.0` | 单次事件最多按多少百分比换算，防止 100% 掉血直接拉满 |
 | `fire_duration_ms` | `800` | 一次性开火时长 |
-| `fire_override` | `true` | 新开火覆盖计时 |
-| `pulse_id` | `null` | 指定波形 ID；空则用当前波形 |
+| `fire_override` | `true` | 仅 `gamehub` 使用：新开火覆盖计时 |
+| `pulse_id` | `null` | 仅 `gamehub` 使用：指定波形 ID；`native` 用 `native.preset` |
 | `heal_reduces` | `true` | `strength` 模式下回血是否降低强度 |
 | `dry_run` | `false` | 桥接器干跑开关；也可用 `--dry-run` 临时覆盖 |
 | `reset_strength_on_start` | `true` | 启动时把基础强度归零 |
 | `reset_strength_on_exit` | `true` | 退出时把基础强度归零 |
 | `reset_on_session_end` | `true` | 视觉模块退出时归零 |
-| `zero_random_strength` | `true` | 启动时将随机强度归零 |
+| `zero_random_strength` | `true` | 仅 `gamehub` 使用：启动时将随机强度归零 |
 
 ### `safety`
 
@@ -409,11 +440,21 @@ Windows 应用商店的 `python.exe` 可能只是占位程序。用 `where.exe p
 
 **桥接器无法连接 DGHub**
 
-确认 DGHub 已启动、电击器已连接、`client_id` 是当前游戏连接的 ID、`base_url` 端口正确。先用 `python dghub.py --check` 排查。DGHub 不可达时桥接器仍会启动，但事件会返回 502。
+先运行 `python dghub.py --check`：
 
-**桥接器打印了 fire，但设备没有输出**
+- `native`：确认 DGHub 原生程序已启动、`base_url` 是 `http://127.0.0.1:8001`、设备 `connected=true`。桥接器连不上时查看日志中的 `DGHub 原生插件连接失败`；DGHub 重启后会自动重连。`/health` 中应能看到 `backend: "native"`、`plugin_id` 和 `reachable: true`。
+- `gamehub`：确认 DGHub 已启动、`client_id` 是当前游戏连接的 ID、`base_url` 端口正确。
 
-检查：DGHub 中是否选了波形、`pulse_id` 是否正确、设备是否连接、DGHub 的输出开关是否打开、强度上限是否为 0，以及是否被 `safety` 限流。第一次使用时请先在 DGHub 界面手动确认波形可以输出。
+DGHub 不可达时桥接器仍会启动，但事件会返回 502。
+
+**原生 DGHub 需要 clientId 吗？**
+
+不需要。原生 DGHub 没有 `/api/v2/game/{clientId}` 这套接口；它使用插件会话 token + WebSocket。项目会自动获取 token 并以 `dghub.native.plugin_id` 连接，`dghub.client_id` 只对 `gamehub` 后端有效。
+
+**桥接器打印了触发，但设备没有输出**
+
+- `native`：检查 `preset_exists` 是否为 `true`、`native.channel` 是否与实际电极通道一致（默认 `a`）、DGHub 是否 `connected=true`，以及是否被 `safety` 限流。原生 DGHub 由插件 `trigger` 直接触发，不需要先点“启动输出”。
+- `gamehub`：检查是否选择了波形、`pulse_id` 是否正确、是否点击了 DGHub 的“启动输出”、强度上限是否为 0，以及是否被 `safety` 限流。
 
 **`strength` 模式回血不降低强度**
 
@@ -421,7 +462,7 @@ Windows 应用商店的 `python.exe` 可能只是占位程序。用 `where.exe p
 
 **端口被占用**
 
-修改 `bridge.port` 与对应的防火墙/快捷方式；视觉模块会自动读取同一个 `config.json`。如果 DGHub 的 `config.yaml` 端口不是默认的 8920，修改 `dghub.base_url`。
+修改 `bridge.port` 与对应的防火墙/快捷方式；视觉模块会自动读取同一个 `config.json`。原生 DGHub 默认端口 8001；Game Hub 默认端口 8920，若其 `config.yaml` 端口不同则修改 `dghub.base_url`。
 
 **日志在哪里**
 
@@ -442,5 +483,6 @@ python -m unittest discover -s tests -t . -v
 - 前台窗口标题匹配基于关键字；如果游戏标题变化，需要更新 `window_titles`。
 - 依赖 Windows 截图与 DGHub 本地 API；DGHub 没有文档化的“取消一次性开火”接口，紧急停止时仍需配合 DGHub 界面或设备电源。
 - 若视觉模块被强制杀死而来不及发送 `session_end`，`strength` 模式下可能残留基础强度；请按 Ctrl+C 停止桥接器或调用 `/panic` 归零。
-- DGHub 的 B 通道倍数、强度变化间隔等设置不在本项目控制范围内；如需绝对可控，请在 DGHub 侧设置更低的强度上限，或关闭这些增强项。
+- 原生 DGHub 的插件层强度是设备最大强度的百分比，设备最大强度、其他插件层和 B 通道倍数由 DGHub 侧决定；如需绝对可控，请在 DGHub 侧设置更低的 A/B 最大强度，并确认没有其他插件处于启用状态。
+- Game Hub 的 B 通道倍数、强度变化间隔等设置不在本项目控制范围内；如需绝对可控，请在 DGHub 侧设置更低的强度上限，或关闭这些增强项。
 - 游戏反作弊与用户协议限制请自行确认；本项目只截屏，不读写游戏内存、不注入游戏进程。

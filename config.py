@@ -20,6 +20,7 @@ import copy
 import json
 import logging
 import logging.handlers
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -62,8 +63,21 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     # 到 DGHub 的连接与电击换算。
     "dghub": {
-        "base_url": "http://127.0.0.1:8920",
+        # native：dghub.top 的原生 DGHub 2.x（插件 token + WebSocket trigger）
+        # gamehub：hyperzlib/DG-Lab-Coyote-Game-Hub（/api/v2/game/{clientId}）
+        "backend": "native",
+        "base_url": "http://127.0.0.1:8001",
+        # 仅 gamehub 后端使用；native 后端用 native.plugin_id 作为身份。
         "client_id": "REPLACE_ME",
+        # native 后端的远程插件身份与触发参数。
+        "native": {
+            "plugin_id": "strinova_dghub",
+            "plugin_name": "Strinova DGHub",
+            "plugin_version": "0.1.0",
+            "preset": "CS2-受伤",
+            "channel": "a",
+            "label": "Strinova HP",
+        },
         "mode": "fire",
         "strength_per_percent": 2.0,
         "min_strength": 1,
@@ -253,6 +267,26 @@ def validate_config(cfg: dict[str, Any]) -> None:
     _require(
         isinstance(dghub.get("client_id"), str) and bool(dghub["client_id"].strip()),
         "dghub.client_id 不能为空",
+    )
+    _require(
+        dghub.get("backend") in ("native", "gamehub"),
+        "dghub.backend 只能是 native 或 gamehub",
+    )
+    native = dghub.get("native")
+    _require(isinstance(native, dict), "dghub.native 必须是对象")
+    _require(
+        isinstance(native.get("plugin_id"), str)
+        and re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", native["plugin_id"]) is not None,
+        "dghub.native.plugin_id 必须匹配 ^[a-z][a-z0-9_-]{1,31}$",
+    )
+    for field in ("plugin_name", "plugin_version", "preset", "label"):
+        _require(
+            isinstance(native.get(field), str) and bool(native[field].strip()),
+            f"dghub.native.{field} 必须是非空字符串",
+        )
+    _require(
+        native.get("channel") in ("a", "b", "both"),
+        "dghub.native.channel 只能是 a、b 或 both",
     )
     _require(dghub.get("mode") in ("fire", "strength"), "dghub.mode 只能是 fire 或 strength")
     _require(
