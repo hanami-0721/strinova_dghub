@@ -66,18 +66,31 @@
 
 ## 安装
 
+如果裸 `python` 命令指向 Microsoft Store 占位程序（`python --version` 没反应或报 9009），请直接使用项目 `.venv` 里的解释器，不要继续用裸 `python`。
+
+如果 `.venv` 还不存在，先用实际 Python 解释器创建：
+
 ```powershell
 cd D:\strinova_dghub
-python -m venv .venv
+& "C:\Users\<你的用户名>\AppData\Local\Python\pythoncore-3.14-64\python.exe" -m venv .venv
+```
+
+安装依赖（本项目的 `.venv` 已存在时可以直接执行）：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+也可以激活虚拟环境：
+
+```powershell
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 ```
 
-如果系统里的 `python` 指向应用商店占位程序，请使用实际解释器路径，例如：
+如果 PowerShell 的执行策略阻止了 `Activate.ps1`，就不要激活，直接使用上面的 `.\.venv\Scripts\python.exe` 完整路径。若 `.venv` 已经创建好，不需要重复执行 `python -m venv .venv`。
 
-```powershell
-& "C:\Users\<你的用户名>\AppData\Local\Python\pythoncore-3.14-64\python.exe" --version
-```
+> 注意：本文中的 `.\.venv\Scripts\python.exe` 是 Windows PowerShell 路径写法；在 Git Bash / WSL 中才可能写成 `/d/...`，两者不要混用。命令里的 `-m pip` 也不能写成 `-m python -m pip`。
 
 ## 第一步：准备 DGHub
 
@@ -104,7 +117,7 @@ python -m pip install -r requirements.txt
 2. 检查设备状态：
 
 ```powershell
-python dghub.py --check
+.\.venv\Scripts\python.exe dghub.py --check
 ```
 
 正常输出应包含 `connected: true`、`device_type: "v2"` 或 `"v3"`、`strength_a` / `strength_b` 以及 `max_strength_a` / `max_strength_b`。该命令只读取接口，不触发输出，也不会连接为插件。
@@ -131,7 +144,7 @@ python dghub.py --check
 4. 启动桥接器：
 
 ```powershell
-python dghub.py
+.\.venv\Scripts\python.exe dghub.py
 ```
 
 桥接器会作为名为 `strinova_dghub` 的远程插件出现在 DGHub 的插件状态中。它启动时会读取 `device_info`，并在 `reset_strength_on_start: true` 时把插件 baseline 归零；不需要像 Game Hub 那样额外点击“启动输出”。
@@ -158,7 +171,7 @@ python dghub.py
 }
 ```
 
-5. 再运行 `python dghub.py --check`。Game Hub 后端启动时默认还会把 `randomStrength` 和基础强度归零，并可按 `pulse_id` 切换波形。
+5. 再运行 `.\.venv\Scripts\python.exe dghub.py --check`。Game Hub 后端启动时默认还会把 `randomStrength` 和基础强度归零，并可按 `pulse_id` 切换波形。
 
 > 两种后端不要同时使用；先确定 `dghub.backend`，再启动桥接器。
 
@@ -170,7 +183,7 @@ python dghub.py
 2. 运行：
 
 ```powershell
-python calibrate.py
+.\.venv\Scripts\python.exe calibrate.py
 ```
 
 3. 在第一步弹出的截图中，拖动框选**血条本身**（尽量贴近血条内部，避开外框和角色名）。按 Enter 确认，按 c 取消。
@@ -188,7 +201,7 @@ python calibrate.py
 标定完成后验证：
 
 ```powershell
-python vision.py --once --delay 3
+.\.venv\Scripts\python.exe vision.py --once --delay 3
 ```
 
 运行后 3 秒内切回游戏窗口。命令会输出 `hp_ratio`（0~1）和截图平均亮度，应该与游戏当前血量比例接近。若输出“前台窗口不是游戏”，请把游戏窗口标题加入 `vision.window_titles`，或临时使用 `--ignore-foreground` 检查截图（忽略前台检查时，命令读取的是执行那一刻的整块屏幕）。
@@ -200,7 +213,7 @@ python vision.py --once --delay 3
 **终端 A：桥接器干跑**
 
 ```powershell
-python dghub.py --dry-run
+.\.venv\Scripts\python.exe dghub.py --dry-run
 ```
 
 终端会显示 `dry_run=true`，并监听 8891。干跑模式下不会调用 DGHub。
@@ -208,7 +221,7 @@ python dghub.py --dry-run
 **终端 B：视觉模块**
 
 ```powershell
-python vision.py --delay 3
+.\.venv\Scripts\python.exe vision.py --delay 3
 ```
 
 3 秒内切回游戏。此时视觉模块正常发送事件到桥接器，桥接器只打印 `DRY-RUN 扣血 ... -> fire ...`，不会真的电击。进入训练场或安全场景，观察扣血、回血、死亡/重生时终端输出是否符合预期。
@@ -216,7 +229,7 @@ python vision.py --delay 3
 也可以让视觉模块自身干跑（不经过桥接器）：
 
 ```powershell
-python vision.py --dry-run --delay 3
+.\.venv\Scripts\python.exe vision.py --dry-run --delay 3
 ```
 
 ## 第四步：正式运行
@@ -225,13 +238,13 @@ python vision.py --dry-run --delay 3
 2. 终端 A：
 
 ```powershell
-python dghub.py
+.\.venv\Scripts\python.exe dghub.py
 ```
 
 3. 终端 B：
 
 ```powershell
-python vision.py --delay 3
+.\.venv\Scripts\python.exe vision.py --delay 3
 ```
 
 4. 切回游戏。扣血时桥接器会调用 DGHub：
@@ -420,7 +433,14 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8891/panic -Headers @{ "X-B
 
 **`python` 没有输出或没有安装依赖**
 
-Windows 应用商店的 `python.exe` 可能只是占位程序。用 `where.exe python` 找到真实解释器，或用 `.venv` 里的 Python。
+Windows 应用商店的 `python.exe` 可能只是占位程序（常见表现为退出码 9009）。直接使用 `.\.venv\Scripts\python.exe`，例如：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe dghub.py --check
+```
+
+不要使用 Git Bash 风格的 `/d/strinova_dghub/...` 路径，也不要在同一个命令里写两次 `-m`。
 
 **视觉模块一直提示“前台窗口不是游戏”**
 
@@ -440,7 +460,7 @@ Windows 应用商店的 `python.exe` 可能只是占位程序。用 `where.exe p
 
 **桥接器无法连接 DGHub**
 
-先运行 `python dghub.py --check`：
+先运行 `.\.venv\Scripts\python.exe dghub.py --check`：
 
 - `native`：确认 DGHub 原生程序已启动、`base_url` 是 `http://127.0.0.1:8001`、设备 `connected=true`。桥接器连不上时查看日志中的 `DGHub 原生插件连接失败`；DGHub 重启后会自动重连。`/health` 中应能看到 `backend: "native"`、`plugin_id` 和 `reachable: true`。
 - `gamehub`：确认 DGHub 已启动、`client_id` 是当前游戏连接的 ID、`base_url` 端口正确。
@@ -473,7 +493,7 @@ DGHub 不可达时桥接器仍会启动，但事件会返回 502。
 测试不连接真实 DGHub，也不截取屏幕：
 
 ```powershell
-python -m unittest discover -s tests -t . -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t . -v
 ```
 
 ## 已知限制
