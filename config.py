@@ -83,8 +83,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "mode": "fire",
         "strength_per_percent": 2.0,
         "min_strength": 1,
-        "max_strength": 20,
-        "max_delta_percent": 20.0,
+        "max_strength": 100,
+        "max_delta_percent": 50.0,
         "fire_duration_ms": 800,
         "fire_override": True,
         "pulse_id": None,
@@ -97,7 +97,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     # 安全硬上限：dghub 段的配置不能超过这里的值。
     "safety": {
-        "hard_max_strength": 40,
+        "hard_max_strength": 100,
         "hard_max_fire_duration_ms": 5000,
         "max_events_per_minute": 60,
     },

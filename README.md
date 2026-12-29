@@ -139,7 +139,7 @@ python -m pip install -r requirements.txt
 - `client_id` 和 `base_url` 的 8920 只属于 `gamehub` 后端；`native` 下 `client_id` 可以保留占位值。
 - `native.preset` 必须是 DGHub 中存在的波形预设名；`--check` 会返回 `preset_exists`。
 - `native.channel` 只能是 `a`、`b`、`both`。默认 `a`；电极接在 B 通道就改成 `b`，双通道改成 `both`。
-- 原生 DGHub 的强度是“设备最大强度的百分比”。本项目 `max_strength=20` 会按当前 DGHub 最大强度换算；例如 DGHub 最大强度 200 时，20 会下发为 10%。建议在 DGHub 中把 A/B 最大强度也设成项目允许的上限（例如 20 或 40）作为额外保护。
+- 原生 DGHub 的强度是“设备最大强度的百分比”。本项目当前 `max_strength=100`，DGHub A/B 最大强度也已设为 100，因此项目上限和硬件上限一致。若你改低 DGHub 最大强度，项目会按新的最大强度自动换算，实际输出仍受 DGHub 上限约束。
 
 4. 启动桥接器：
 
@@ -361,8 +361,8 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8891/panic -Headers @{ "X-B
 | `mode` | `fire` | `fire` 或 `strength` |
 | `strength_per_percent` | `2.0` | 每扣 1% 血对应的强度 |
 | `min_strength` | `1` | 单次强度下限 |
-| `max_strength` | `20` | 单次/基础上限 |
-| `max_delta_percent` | `20.0` | 单次事件最多按多少百分比换算，防止 100% 掉血直接拉满 |
+| `max_strength` | `100` | 单次/基础上限；当前与 DGHub A/B 最大强度一致 |
+| `max_delta_percent` | `50.0` | 单次事件最多按 50% 掉血换算；50% 及以上可达 `max_strength=100` |
 | `fire_duration_ms` | `800` | 一次性开火时长 |
 | `fire_override` | `true` | 仅 `gamehub` 使用：新开火覆盖计时 |
 | `pulse_id` | `null` | 仅 `gamehub` 使用：指定波形 ID；`native` 用 `native.preset` |
@@ -377,7 +377,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8891/panic -Headers @{ "X-B
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `hard_max_strength` | `40` | `max_strength` 的硬上限，配置超过它会启动失败 |
+| `hard_max_strength` | `100` | `max_strength` 的硬上限，配置超过它会启动失败 |
 | `hard_max_fire_duration_ms` | `5000` | `fire_duration_ms` 的硬上限 |
 | `max_events_per_minute` | `60` | 桥接器每分钟最多执行的动作数，超出会跳过并记录 |
 

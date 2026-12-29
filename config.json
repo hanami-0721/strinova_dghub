@@ -46,8 +46,8 @@
     "mode": "fire",
     "strength_per_percent": 2.0,
     "min_strength": 1,
-    "max_strength": 20,
-    "max_delta_percent": 20.0,
+    "max_strength": 100,
+    "max_delta_percent": 50.0,
     "fire_duration_ms": 800,
     "fire_override": true,
     "pulse_id": null,
@@ -59,7 +59,7 @@
     "zero_random_strength": true
   },
   "safety": {
-    "hard_max_strength": 40,
+    "hard_max_strength": 100,
     "hard_max_fire_duration_ms": 5000,
     "max_events_per_minute": 60
   },
