@@ -1,14 +1,14 @@
 {
   "vision": {
     "region": {
-      "left": 800,
-      "top": 950,
-      "width": 320,
-      "height": 30
+      "left": 108,
+      "top": 1018,
+      "width": 240,
+      "height": 18
     },
     "all_screens": true,
-    "hsv_lower": [0, 120, 120],
-    "hsv_upper": [10, 255, 255],
+    "hsv_lower": [0, 0, 200],
+    "hsv_upper": [179, 40, 255],
     "min_column_fill": 0.3,
     "min_mean_brightness": 8.0,
     "sample_interval_s": 0.05,

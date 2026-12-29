@@ -34,10 +34,12 @@ DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.json"
 DEFAULT_CONFIG: dict[str, Any] = {
     # 视觉识别：截屏区域、HSV 颜色、采样频率与状态机参数。
     "vision": {
-        "region": {"left": 800, "top": 950, "width": 320, "height": 30},
+        "region": {"left": 108, "top": 1018, "width": 240, "height": 18},
         "all_screens": True,
-        "hsv_lower": [0, 120, 120],
-        "hsv_upper": [10, 255, 255],
+        # 默认按 1920x1080 下《卡拉彼丘》左下角白色生命条标定。
+        # 紫色护甲条在更上方，不包含在本区域内。
+        "hsv_lower": [0, 0, 200],
+        "hsv_upper": [179, 40, 255],
         "min_column_fill": 0.3,
         "min_mean_brightness": 8.0,
         "sample_interval_s": 0.05,
